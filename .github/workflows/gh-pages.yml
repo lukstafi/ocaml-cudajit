@@ -7,8 +7,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
-  pages: write
 
 concurrency:
   group: "pages"
@@ -18,19 +16,24 @@ jobs:
   build:
     # Avoid Ubuntu 24.04, see: https://github.com/ocaml/opam/issues/5968
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pages: read
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: Jimver/cuda-toolkit@v0.2.22
+      - uses: Jimver/cuda-toolkit@v0.2.36
         id: cuda-toolkit
         with:
+          # Match ci.yml's pinned 12.8.1 toolkit (v0.2.36 defaults to CUDA 13.2.0).
+          cuda: '12.8.1'
           method: network
           sub-packages: '[ "cudart", "cudart-dev", "nvrtc", "nvrtc-dev" ]'
 
       - name: Cache opam
         id: cache-opam
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.opam
           key: opam-ubuntu-22.04-5.2.0
@@ -43,7 +46,7 @@ jobs:
         run: opam pin -n .
 
       - name: Depext
-        run: opam depext -yt ocannl_npy arrayjit neural_nets_lib
+        run: opam install -y -d --depext-only cudajit
 
       - name: Deps
         run: opam install -d . --deps-only
@@ -52,10 +55,10 @@ jobs:
         run: opam exec -- dune build @doc
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: './_build/default/_doc/_html'
 
@@ -65,6 +68,9 @@ jobs:
     # duplicate github-pages artifact.
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
 
     environment:
       name: github-pages
@@ -73,4 +79,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
