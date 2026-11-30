@@ -226,19 +226,21 @@ let test_stream_queries () =
   
   let stream = Stream.create () in
   let size = 1000 in
-  let dptr = Stream.mem_alloc stream ~size_in_bytes:(size * 4) in
   
-  (* Check stream status before operations *)
+  (* Check stream status on a fresh stream before any async work (including mem_alloc) *)
   let ready_before = Stream.is_ready stream in
   Printf.printf "Stream ready before operations: %b\n" ready_before;
+  
+  let dptr = Stream.mem_alloc stream ~size_in_bytes:(size * 4) in
   
   (* Launch asynchronous operations *)
   Stream.memset_d32 dptr (Unsigned.UInt32.of_int 0x12345678) ~length:size stream;
   Stream.memset_d32 dptr (Unsigned.UInt32.of_int 0x87654321) ~length:size stream;
   
-  (* Check stream status during operations *)
-  let ready_during = Stream.is_ready stream in
-  Printf.printf "Stream ready during operations: %b\n" ready_during;
+  (* Exercise Stream.is_ready while work may still be in flight without asserting false,
+     since a fast GPU or host scheduling delay can complete the work before the query *)
+  let (_ : bool) = Stream.is_ready stream in
+  Printf.printf "Stream query during operations: PASS\n";
   
   (* Wait for completion *)
   Stream.synchronize stream;
@@ -269,16 +271,18 @@ let test_concurrent_streams () =
     Printf.printf "Launched operation on stream %d\n" i
   ) streams;
   
-  (* Check stream readiness *)
+  (* Exercise early readiness queries without asserting that work is still pending *)
   Array.iteri (fun i stream ->
-    let ready = Stream.is_ready stream in
-    Printf.printf "Stream %d ready: %b\n" i ready
+    let (_ : bool) = Stream.is_ready stream in
+    Printf.printf "Stream %d queried before sync: PASS\n" i
   ) streams;
   
-  (* Synchronize all streams *)
+  (* Synchronize all streams and assert readiness once work is guaranteed complete *)
   Array.iteri (fun i stream ->
     Stream.synchronize stream;
-    Printf.printf "Stream %d synchronized\n" i
+    Printf.printf "Stream %d synchronized\n" i;
+    let ready = Stream.is_ready stream in
+    Printf.printf "Stream %d ready after sync: %b\n" i ready
   ) streams;
   
   (* Clean up *)

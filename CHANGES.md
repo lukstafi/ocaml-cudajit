@@ -43,6 +43,10 @@
 
 ### Fixed
 
+- `test/test_streams`: removed timing-dependent `Stream.is_ready` golden
+  expectations that assumed queued async work was still pending on fast GPUs;
+  readiness is now asserted before queuing work and after `Stream.synchronize`.
+
 - `Module.load_data_ex` now passes scalar JIT options and log buffer capacities
   in the format CUDA expects. JIT error buffers can report diagnostics when
   loading PTX fails.
