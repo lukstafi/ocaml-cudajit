@@ -713,7 +713,7 @@ module Module : sig
   val get_function : t -> name:string -> func
   (** The returned function retains the module, so the module is not finalized (unloaded) while
       the function is still in use. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MODULE.html#group__CUDA__MODULE_1ga52be009b0d4045811b30c965e1cb2cf}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MODULE.html#group__cuda__module_1gaa52be009b0d4045811b30c965e1cb2cf}
        cuModuleGetFunction}. *)
 
   (** Resource usage and compilation properties of a CUDA function. *)
@@ -734,7 +734,7 @@ module Module : sig
 
   val get_global : t -> name:string -> Deviceptr.t * Unsigned.size_t
   (** See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MODULE.html#group__CUDA__MODULE_1gf3e43672e26073b1081476dbf47a86ab}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MODULE.html#group__cuda__module_1gaf3e43672e26073b1081476dbf47a86ab}
        cuModuleGetGlobal}. *)
 
   (** How the occupancy calculator handles special cases; the empty flag list is
