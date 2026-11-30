@@ -36,6 +36,9 @@ jobs:
     - uses: Jimver/cuda-toolkit@v0.2.36
       id: cuda-toolkit
       with:
+        # Pin to the 12.8.1 toolkit previously installed by v0.2.22; v0.2.36 defaults to
+        # CUDA 13.2.0, which breaks test_no_device/saxpy_ptx on Linux and Windows.
+        cuda: '12.8.1'
         method: network
         sub-packages: ${{ matrix.packages }}
     - uses: ocaml/setup-ocaml@v3
