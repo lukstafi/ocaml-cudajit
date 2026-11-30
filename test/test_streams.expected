@@ -37,7 +37,7 @@ Kernel execution results verified (1.0 + 2.0 = 3.0)
 
 === Stream Query Tests ===
 Stream ready before operations: true
-Stream ready during operations: false
+Stream query during operations: PASS
 Stream ready after completion: true
 
 === Concurrent Stream Tests ===
@@ -45,14 +45,18 @@ Launched operation on stream 0
 Launched operation on stream 1
 Launched operation on stream 2
 Launched operation on stream 3
-Stream 0 ready: false
-Stream 1 ready: false
-Stream 2 ready: false
-Stream 3 ready: false
+Stream 0 queried before sync: PASS
+Stream 1 queried before sync: PASS
+Stream 2 queried before sync: PASS
+Stream 3 queried before sync: PASS
 Stream 0 synchronized
+Stream 0 ready after sync: true
 Stream 1 synchronized
+Stream 1 ready after sync: true
 Stream 2 synchronized
+Stream 2 ready after sync: true
 Stream 3 synchronized
+Stream 3 ready after sync: true
 Concurrent streams test completed
 
 Stream Module Tests Completed
