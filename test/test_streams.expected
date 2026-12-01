@@ -67,6 +67,8 @@ Stream.synchronize after destroy: Use_after_free { func = Stream.synchronize; ar
 Stream.is_ready after destroy: Use_after_free { func = Stream.is_ready; arg = stream }
 Stream.get_context after destroy: Use_after_free { func = Stream.get_context; arg = stream }
 Delimited_event.record after destroy: Use_after_free { func = Event.record; arg = stream }
+Stream.mem_free after destroy: freed
+Destroying no_stream is a no-op: true
 Finalizer after destroy is a no-op: true
 
 Stream Module Tests Completed

@@ -840,7 +840,10 @@ module Stream : sig
   val mem_free : t -> Deviceptr.t -> unit
   (** See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga41acf4131f672a2a75cd93d3241f10cf}
-       cuMemFreeAsync}. *)
+       cuMemFreeAsync}. If the stream was already destroyed (see {!destroy}), the pointer is freed
+      synchronously with
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
+       cuMemFree} instead. *)
 
   val memcpy_H_to_D_unsafe :
     dst:Deviceptr.t -> src:unit Ctypes.ptr -> size_in_bytes:int -> t -> unit
@@ -995,7 +998,9 @@ module Stream : sig
       does anything, and the finalizer covers the non-eager case. Intended e.g. for deterministic
       teardown in an [at_exit] handler. Unlike the finalizer, errors from the driver are raised
       (wrap the call if the driver may already be deinitialized). Passing a destroyed stream to any
-      other function in this library raises {!Use_after_free}. *)
+      other function in this library raises {!Use_after_free}, except {!mem_free}: an allocation
+      from {!mem_alloc} that outlives its stream is freed synchronously instead. Destroying
+      {!no_stream} is a no-op. *)
 
   val get_context : t -> Context.t
   (** See

@@ -322,7 +322,25 @@ let test_stream_destroy () =
   raises_use_after_free "Delimited_event.record" (fun () ->
       ignore (Delimited_event.record stream : Delimited_event.t));
   Deviceptr.mem_free dptr;
-  (* Collect the destroyed stream: the finalizer must not destroy it (or decrement) a second time.
+  (* Stream-ordered allocations that outlive their stream: an explicit free and the finalizer must
+     both free them instead of raising. *)
+  let stream = Stream.create () in
+  let kept = Stream.mem_alloc stream ~size_in_bytes:4096 in
+  let dropped = Stream.mem_alloc stream ~size_in_bytes:4096 in
+  ignore (Sys.opaque_identity dropped);
+  Stream.destroy stream;
+  (match Stream.mem_free stream kept with
+  | () -> Printf.printf "Stream.mem_free after destroy: freed\n"
+  | exception e -> Printf.printf "Stream.mem_free after destroy: %s (FAIL)\n" (Printexc.to_string e));
+  (* Destroying the shared NULL stream is a no-op: it stays usable and uncounted. *)
+  let live = Stream.get_total_live_streams () in
+  Stream.destroy Stream.no_stream;
+  let dptr = Deviceptr.mem_alloc ~size_in_bytes:(size * 4) in
+  Stream.memset_d32 dptr (Unsigned.UInt32.of_int 1) ~length:size Stream.no_stream;
+  Context.synchronize ();
+  Deviceptr.mem_free dptr;
+  Printf.printf "Destroying no_stream is a no-op: %b\n" (Stream.get_total_live_streams () = live);
+  (* Collect the destroyed streams: the finalizer must not destroy it (or decrement) a second time.
      Other test streams may be collected too, so only check that the count stays non-negative. *)
   Gc.full_major ();
   Printf.printf "Finalizer after destroy is a no-op: %b\n" (Stream.get_total_live_streams () >= 0)

@@ -2252,8 +2252,14 @@ module Stream = struct
 
   let mem_free stream (Deviceptr { ptr; freed }) =
     if Atomic.compare_and_set freed false true then
-      check "cu_mem_free_async"
-      @@ Cuda.cu_mem_free_async ptr (live_stream ~func:"Stream.mem_free" stream)
+      if Atomic.get stream.destroyed then
+        (* The allocation outlived its stream (an eager [destroy], or this is the finalizer of
+           [mem_alloc] running after it). [destroy] synchronized the stream before destroying it, so
+           no work queued on it can still use the allocation, and [cuMemFree] accepts stream-ordered
+           allocations: free it synchronously, as [Deviceptr]'s finalizer does, rather than refusing
+           and leaking it. *)
+        check "cu_mem_free" @@ Cuda.cu_mem_free ptr
+      else check "cu_mem_free_async" @@ Cuda.cu_mem_free_async ptr stream.stream
 
   let mem_alloc stream ~size_in_bytes =
     let open Ctypes in
@@ -2395,7 +2401,8 @@ module Stream = struct
     (* The compare-and-set makes destruction idempotent and race-free between an eager [destroy] and
        the GC finalizer (which may run on another domain): only the winner touches the handle or the
        live-stream counter. *)
-    if Atomic.compare_and_set stream.destroyed false true then (
+    (* [no_stream] is the shared NULL-stream wrapper: it was never created nor counted here. *)
+    if stream != no_stream && Atomic.compare_and_set stream.destroyed false true then (
       (* Decrement first: when the finalizer swallows a dead-handle error raised below, the stream
          is gone regardless and must not stay counted as live. *)
       Atomic.decr total_live_streams;
