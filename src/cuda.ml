@@ -1274,7 +1274,12 @@ type stream = {
          retention onto the graph value (a stream synchronize must not release resources a graph
          replay still needs). *)
   destroyed : atomic_bool;
-      (* Set exactly once, by whichever of [Stream.destroy] or the GC finalizer gets there first. *)
+      (* Set exactly once, by whichever of [Stream.destroy] or the GC finalizer gets there first. It
+         is set BEFORE the stream is drained: it means "destruction has started". *)
+  deferred_frees : memptr list option Atomic.t;
+      (* Stream-ordered allocations whose [Stream.mem_free] arrived after destruction started.
+         [Some] until [Stream.destroy] has drained the stream, which then frees them and closes the
+         list by setting it to [None]; after that, frees go straight to [cuMemFree]. *)
 }
 
 let sexp_of_stream
@@ -1285,6 +1290,7 @@ let sexp_of_stream
       keep_ctx_alive = _;
       capture_baseline = _;
       destroyed;
+      deferred_frees = _;
     } =
   Sexplib0.Sexp.List
     [
@@ -1347,6 +1353,7 @@ let no_stream =
     keep_ctx_alive = None;
     capture_baseline = None;
     destroyed = Atomic.make false;
+    deferred_frees = Atomic.make (Some []);
   }
 
 (* Contexts created by this library are destroyed by a [Gc.finalise] finalizer attached to the
@@ -2252,14 +2259,22 @@ module Stream = struct
 
   let mem_free stream (Deviceptr { ptr; freed }) =
     if Atomic.compare_and_set freed false true then
-      if Atomic.get stream.destroyed then
-        (* The allocation outlived its stream (an eager [destroy], or this is the finalizer of
-           [mem_alloc] running after it). [destroy] synchronized the stream before destroying it, so
-           no work queued on it can still use the allocation, and [cuMemFree] accepts stream-ordered
-           allocations: free it synchronously, as [Deviceptr]'s finalizer does, rather than refusing
-           and leaking it. *)
-        check "cu_mem_free" @@ Cuda.cu_mem_free ptr
-      else check "cu_mem_free_async" @@ Cuda.cu_mem_free_async ptr stream.stream
+      if not (Atomic.get stream.destroyed) then
+        check "cu_mem_free_async" @@ Cuda.cu_mem_free_async ptr stream.stream
+      else
+        (* The allocation outlives its stream (an eager [destroy], or this is the finalizer of
+           [mem_alloc] running after it). [cuMemFree] does not wait for stream-ordered work, so it
+           is only safe once [destroy] has drained the stream: until then, hand the pointer to
+           [destroy], which frees it after synchronizing. Never wait here: a finalizer can run
+           inside [destroy] itself. *)
+        let rec defer () =
+          match Atomic.get stream.deferred_frees with
+          | None -> check "cu_mem_free" @@ Cuda.cu_mem_free ptr
+          | Some ptrs as old ->
+              if not (Atomic.compare_and_set stream.deferred_frees old (Some (ptr :: ptrs))) then
+                defer ()
+        in
+        defer ()
 
   let mem_alloc stream ~size_in_bytes =
     let open Ctypes in
@@ -2410,6 +2425,11 @@ module Stream = struct
          until all queued GPU work completes. Synchronize first, then release. *)
       (try check "cu_stream_synchronize" @@ Cuda.cu_stream_synchronize stream.stream
        with Cuda_error _ -> ());
+      (* The stream is drained: free the allocations [Stream.mem_free] deferred to us, and close the
+         list so later frees go straight to [cuMemFree]. *)
+      (match Atomic.exchange stream.deferred_frees None with
+      | None -> ()
+      | Some ptrs -> List.iter (fun ptr -> check "cu_mem_free" @@ Cuda.cu_mem_free ptr) ptrs);
       release_stream stream;
       check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream)
 
@@ -2429,6 +2449,7 @@ module Stream = struct
         keep_ctx_alive = keep_alive_current_context ();
         capture_baseline = None;
         destroyed = Atomic.make false;
+        deferred_frees = Atomic.make (Some []);
       }
     in
     Stdlib.Gc.finalise (fun stream -> ignore_dead_handle @@ fun () -> destroy stream) stream;
@@ -2648,6 +2669,8 @@ module Delimited_event = struct
   let query event = if event.is_released then true else Event.query event.event
 
   let record ?blocking_sync ?interprocess ?external_ stream =
+    (* Check before creating the event: it has no finalizer, so a failed record would leak it. *)
+    check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
     let event = Event.create_event ?blocking_sync ~enable_timing:false ?interprocess () in
     Event.record ?external_ event stream;
     let result = { event; is_released = false } in

@@ -49,7 +49,8 @@
   Passing a destroyed stream to any other stream, event or graph function now
   raises `Use_after_free` instead of handing a dead handle to the driver. The
   exception is `Stream.mem_free` (and the finalizer of `Stream.mem_alloc`): an
-  allocation that outlives its stream is freed synchronously with `cuMemFree`.
+  allocation that outlives its stream is freed with `cuMemFree` once the stream
+  is drained (by `destroy` itself when the free arrives mid-destruction).
   Destroying `Stream.no_stream` is a no-op.
 
 - `Use_after_free` is now exported from `Cuda` (it was raised for freed device
