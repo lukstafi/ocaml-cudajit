@@ -10,7 +10,7 @@ authors: ["Lukasz Stafiniak"]
 license: "MIT"
 tags: ["cuda" "jit" "nvrtc"]
 homepage: "https://github.com/lukstafi/ocaml-cudajit"
-doc: "https://github.com/lukstafi/ocaml-cudajit/blob/master/README.md"
+doc: "https://github.com/lukstafi/ocaml-cudajit/blob/main/README.md"
 bug-reports: "https://github.com/lukstafi/ocaml-cudajit/issues"
 depends: [
   "ocaml" {>= "4.14"}

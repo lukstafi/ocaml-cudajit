@@ -18,7 +18,7 @@
 (license MIT)
 
 (documentation
- https://github.com/lukstafi/ocaml-cudajit/blob/master/README.md)
+ https://github.com/lukstafi/ocaml-cudajit/blob/main/README.md)
 
 (package
  (name cudajit)
