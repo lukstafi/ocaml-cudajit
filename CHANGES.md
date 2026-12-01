@@ -41,7 +41,45 @@
   `cuMemHostRegister_v2` (the current ABI mapped by `cuda.h`, accepting
   non-page-aligned buffers) and `cuMemHostUnregister`.
 
+- `Stream.destroy`: eager, idempotent stream destruction (waits for queued
+  work, releases retained kernel arguments and delimited events, then calls
+  `cuStreamDestroy`). A compare-and-set flag makes it safe to call repeatedly
+  and to race with the GC finalizer, so it suits deterministic `at_exit`
+  teardown; `Stream.get_total_live_streams` is decremented exactly once.
+  Passing a destroyed stream to any other stream, event or graph function now
+  raises `Use_after_free` instead of handing a dead handle to the driver. The
+  exception is `Stream.mem_free` (and the finalizer of `Stream.mem_alloc`): an
+  allocation that outlives its stream is freed with `cuMemFree` once the stream
+  is drained (by `destroy` itself when the free arrives mid-destruction).
+  Destroying `Stream.no_stream` is a no-op.
+
+- `Use_after_free` is now exported from `Cuda` (it was raised for freed device
+  pointers and destroyed graphs but could not be matched by callers).
+
+- `Cuda.driver_get_version` (`cuDriverGetVersion`): the CUDA version the
+  installed driver supports, as `1000 * major + 10 * minor`. Does not require
+  `init`. New FFI binding: `cuDriverGetVersion`.
+
+- `Nvrtc.version` (`nvrtcVersion`): the `(major, minor)` version of the NVRTC
+  library the process loaded.
+
+### Changed
+
+- CUDA 13 support in CI: the toolkit is no longer pinned to 12.8.1. On
+  Windows, CUDA 13 installs its DLLs under `bin\x64`, which must be on `PATH`
+  (see README).
+
+- Formatting is pinned to ocamlformat 0.29.0 and checked in CI; driver API
+  documentation links point to NVIDIA's current `/cuda_driver_api/` pages.
+
 ### Fixed
+
+- `test_no_device/saxpy_ptx`: also scrubs `Compiler Build ID: UNKNOWN`, which
+  CUDA 13.2 NVRTC prints instead of a numeric build ID.
+
+- `test/test_events`: no longer asserts `Delimited_event.query` before
+  synchronizing (an asynchronous record may not have completed yet);
+  readiness is asserted after `Delimited_event.synchronize`.
 
 - `test/test_streams`: removed timing-dependent `Stream.is_ready` golden
   expectations that assumed queued async work was still pending on fast GPUs;

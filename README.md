@@ -4,7 +4,9 @@ Bindings to the NVIDIA `cuda` and `nvrtc` libraries with a unified interface.
 
 This project is sponsored by [Ahrefs](https://ocaml.org/success-stories/peta-byte-scale-web-crawler)! [Visit the Ahrefs website](https://ahrefs.com/).
 
-Requires a recent version of CUDA.
+Requires a recent version of CUDA (12.x or 13.x).
+
+On Windows with CUDA 13, the toolkit's DLLs (e.g. `nvrtc64_130_0.dll`) live in `%CUDA_PATH%\bin\x64` rather than `%CUDA_PATH%\bin`; make sure that directory is on your `PATH`, otherwise executables fail to start with `0xc0000135` (`STATUS_DLL_NOT_FOUND`).
 
 Paraphrased from the [SAXPY example](test/saxpy.ml):
 

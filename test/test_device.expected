@@ -1,5 +1,7 @@
 Starting Device Module Tests
 
+Driver version query: true
+
 === Device Enumeration Tests ===
 Device count check: PASS
 Device 0 access: PASS

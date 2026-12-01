@@ -8,18 +8,25 @@ type result = nvrtc_result
 let sexp_of_result = function
   | NVRTC_SUCCESS -> Sexplib0.Sexp.Atom "NVRTC_SUCCESS"
   | NVRTC_ERROR_OUT_OF_MEMORY -> Sexplib0.Sexp.Atom "NVRTC_ERROR_OUT_OF_MEMORY"
-  | NVRTC_ERROR_PROGRAM_CREATION_FAILURE -> Sexplib0.Sexp.Atom "NVRTC_ERROR_PROGRAM_CREATION_FAILURE"
+  | NVRTC_ERROR_PROGRAM_CREATION_FAILURE ->
+      Sexplib0.Sexp.Atom "NVRTC_ERROR_PROGRAM_CREATION_FAILURE"
   | NVRTC_ERROR_INVALID_INPUT -> Sexplib0.Sexp.Atom "NVRTC_ERROR_INVALID_INPUT"
   | NVRTC_ERROR_INVALID_PROGRAM -> Sexplib0.Sexp.Atom "NVRTC_ERROR_INVALID_PROGRAM"
   | NVRTC_ERROR_INVALID_OPTION -> Sexplib0.Sexp.Atom "NVRTC_ERROR_INVALID_OPTION"
   | NVRTC_ERROR_COMPILATION -> Sexplib0.Sexp.Atom "NVRTC_ERROR_COMPILATION"
-  | NVRTC_ERROR_BUILTIN_OPERATION_FAILURE -> Sexplib0.Sexp.Atom "NVRTC_ERROR_BUILTIN_OPERATION_FAILURE"
-  | NVRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION -> Sexplib0.Sexp.Atom "NVRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION"
-  | NVRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION -> Sexplib0.Sexp.Atom "NVRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION"
-  | NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID -> Sexplib0.Sexp.Atom "NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID"
+  | NVRTC_ERROR_BUILTIN_OPERATION_FAILURE ->
+      Sexplib0.Sexp.Atom "NVRTC_ERROR_BUILTIN_OPERATION_FAILURE"
+  | NVRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION ->
+      Sexplib0.Sexp.Atom "NVRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION"
+  | NVRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION ->
+      Sexplib0.Sexp.Atom "NVRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION"
+  | NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID ->
+      Sexplib0.Sexp.Atom "NVRTC_ERROR_NAME_EXPRESSION_NOT_VALID"
   | NVRTC_ERROR_INTERNAL_ERROR -> Sexplib0.Sexp.Atom "NVRTC_ERROR_INTERNAL_ERROR"
   | NVRTC_ERROR_TIME_FILE_WRITE_FAILED -> Sexplib0.Sexp.Atom "NVRTC_ERROR_TIME_FILE_WRITE_FAILED"
-  | NVRTC_ERROR_UNCATEGORIZED i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "NVRTC_ERROR_UNCATEGORIZED"; Sexplib0.Sexp.Atom (Int64.to_string i)]
+  | NVRTC_ERROR_UNCATEGORIZED i ->
+      Sexplib0.Sexp.List
+        [ Sexplib0.Sexp.Atom "NVRTC_ERROR_UNCATEGORIZED"; Sexplib0.Sexp.Atom (Int64.to_string i) ]
 
 exception Nvrtc_error of { status : result; message : string }
 
@@ -34,6 +41,13 @@ let error_printer = function
 let () = Printexc.register_printer error_printer
 let is_success = function NVRTC_SUCCESS -> true | _ -> false
 
+let version () =
+  let open Ctypes in
+  let major = allocate int 0 and minor = allocate int 0 in
+  let status = Nvrtc_funs.nvrtc_version major minor in
+  if status <> NVRTC_SUCCESS then raise @@ Nvrtc_error { status; message = "nvrtc_version" };
+  (!@major, !@minor)
+
 type compile_to_ptx_result = {
   log : string option;
   ptx : (char Ctypes.ptr[@sexp.opaque]);
@@ -41,15 +55,18 @@ type compile_to_ptx_result = {
 }
 
 let sexp_of_compile_to_ptx_result { log; ptx = _; ptx_length } =
-  let log_sexp = match log with
+  let log_sexp =
+    match log with
     | None -> Sexplib0.Sexp.Atom "None"
-    | Some s -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "Some"; Sexplib0.Sexp.Atom s]
+    | Some s -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Some"; Sexplib0.Sexp.Atom s ]
   in
-  Sexplib0.Sexp.List [
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "log"; log_sexp];
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "ptx"; Sexplib0.Sexp.Atom "<opaque>"];
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "ptx_length"; Sexplib0.Sexp.Atom (Int.to_string ptx_length)]
-  ]
+  Sexplib0.Sexp.List
+    [
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "log"; log_sexp ];
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "ptx"; Sexplib0.Sexp.Atom "<opaque>" ];
+      Sexplib0.Sexp.List
+        [ Sexplib0.Sexp.Atom "ptx_length"; Sexplib0.Sexp.Atom (Int.to_string ptx_length) ];
+    ]
 
 let compile_to_ptx ~cu_src ~name ~options ~with_debug =
   let open Ctypes in
@@ -79,9 +96,10 @@ let compile_to_ptx ~cu_src ~name ~options ~with_debug =
     let string_arrays = Array.map (fun v -> CArray.of_string v) options in
     let c_options = CArray.make (ptr char) num_options in
     Array.iteri (fun i arr -> CArray.start arr |> CArray.set c_options i) string_arrays;
-    (c_options, string_arrays)  (* Return both to keep string_arrays alive *)
+    (c_options, string_arrays)
+    (* Return both to keep string_arrays alive *)
   in
-  let (c_options, string_arrays_keep_alive) = get_c_options options in
+  let c_options, string_arrays_keep_alive = get_c_options options in
   (* Use Sys.opaque_identity to ensure arrays stay alive during the NVRTC call *)
   let status = Nvrtc_funs.nvrtc_compile_program !@prog num_options @@ CArray.start c_options in
   ignore (Sys.opaque_identity string_arrays_keep_alive);

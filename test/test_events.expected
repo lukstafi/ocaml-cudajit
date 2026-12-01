@@ -16,8 +16,9 @@ Successfully synchronized streams using events
 === Delimited Event Tests ===
 Created delimited event
 Initially released: false
-Delimited event ready: true
+Queried delimited event before sync
 Synchronized delimited event
+Delimited event ready after sync: true
 Released after sync: true
 Delimited event released after stream sync: false
 

@@ -16,9 +16,9 @@ let () =
   let num_blocks = 32 in
   let num_threads = 128 in
   let module Cu = Cuda in
-  (* [Module.load_data_ex] retries [cu_module_load_data_ex] when the driver rejects the PTX
-     version emitted by a newer nvrtc, so the number of consecutive calls is machine-dependent —
-     collapse the repeats to keep the trace stable. *)
+  (* [Module.load_data_ex] retries [cu_module_load_data_ex] when the driver rejects the PTX version
+     emitted by a newer nvrtc, so the number of consecutive calls is machine-dependent — collapse
+     the repeats to keep the trace stable. *)
   let last_message = ref "" in
   Cu.cuda_call_hook :=
     Some

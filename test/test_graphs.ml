@@ -16,8 +16,8 @@ let num_threads = 32
 let size = num_threads * num_blocks
 
 (* Compiles and loads the module, captures two launches, and returns only the instantiated graph:
-   the module, kernel, and graph template become unreachable when this returns, so the replay
-   below exercises the exec's retention of the captured operations' resources. *)
+   the module, kernel, and graph template become unreachable when this returns, so the replay below
+   exercises the exec's retention of the captured operations' resources. *)
 let make_exec dBuf stream =
   let module Cu = Cuda in
   let prog = Nvrtc.compile_to_ptx ~cu_src:kernel ~name:"add_scalar" ~options:[] ~with_debug:true in

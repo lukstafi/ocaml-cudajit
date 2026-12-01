@@ -5,6 +5,7 @@ module Functions (F : Ctypes.FOREIGN) = struct
   module E = Types_generated
 
   let cu_init = F.foreign "cuInit" F.(int @-> returning E.cu_result)
+  let cu_driver_get_version = F.foreign "cuDriverGetVersion" F.(ptr int @-> returning E.cu_result)
   let cu_device_get_count = F.foreign "cuDeviceGetCount" F.(ptr int @-> returning E.cu_result)
   let cu_device_get = F.foreign "cuDeviceGet" F.(ptr E.cu_device @-> int @-> returning E.cu_result)
 
@@ -61,8 +62,7 @@ module Functions (F : Ctypes.FOREIGN) = struct
      fixed one given here. *)
   let cu_occupancy_max_potential_block_size =
     F.foreign "cudajit_cuOccupancyMaxPotentialBlockSize_compat"
-      F.(
-        ptr int @-> ptr int @-> cu_function @-> size_t @-> int @-> uint @-> returning E.cu_result)
+      F.(ptr int @-> ptr int @-> cu_function @-> size_t @-> int @-> uint @-> returning E.cu_result)
 
   let cu_mem_alloc =
     F.foreign "cuMemAlloc" F.(ptr cu_deviceptr @-> size_t @-> returning E.cu_result)
