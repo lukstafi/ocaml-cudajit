@@ -5,6 +5,7 @@ module Functions (F : Ctypes.FOREIGN) = struct
   module E = Types_generated
 
   let cu_init = F.foreign "cuInit" F.(int @-> returning E.cu_result)
+  let cu_driver_get_version = F.foreign "cuDriverGetVersion" F.(ptr int @-> returning E.cu_result)
   let cu_device_get_count = F.foreign "cuDeviceGetCount" F.(ptr int @-> returning E.cu_result)
   let cu_device_get = F.foreign "cuDeviceGet" F.(ptr E.cu_device @-> int @-> returning E.cu_result)
 

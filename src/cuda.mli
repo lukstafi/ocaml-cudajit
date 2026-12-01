@@ -10,7 +10,12 @@ val sexp_of_result : result -> Sexplib0.Sexp.t
 exception Cuda_error of { status : result; message : string }
 (** Error codes returned by CUDA functions are converted to exceptions. The message stores a
     snake-case variant of the offending CUDA function name (see {!Cuda_ffi.Bindings.Functions} for
-    the direct funciton bindings). *)
+    the direct function bindings). *)
+
+exception Use_after_free of { func : string; arg : string }
+(** Raised instead of calling into the driver when argument [arg] of function [func] is a handle
+    that was already released: a freed {!Deviceptr.t}, a destroyed {!Stream.t}, or a destroyed
+    {!Graph.t} / {!Graph.exec}. *)
 
 val is_success : result -> bool
 
@@ -22,6 +27,14 @@ val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See
     {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__INITIALIZE.html#group__cuda__initialize_1ga0a2f1517e1bd8502c7194c3a8c134bc3}
      cuInit}. *)
+
+val driver_get_version : unit -> int
+(** The latest CUDA version the installed driver supports, encoded as [1000 * major + 10 * minor]
+    (e.g. [13050] for CUDA 13.5). Does not require {!init}. Note this is the driver's CUDA API
+    level, not the kernel-mode driver build (e.g. [620.70.06]): two driver builds supporting the
+    same CUDA version report the same number. See
+    {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__VERSION.html#group__cuda__version_1ga8b7a10395392e049006e61bcdc8ebe71}
+     cuDriverGetVersion}. *)
 
 (** Managing a CUDA GPU device and its primary context. See:
     {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__DEVICE.html#group__cuda__device}
@@ -971,7 +984,18 @@ module Stream : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga244c8833de4596bcd31a06cdf21ee758}
        cuStreamDestroy}. This is meant to be safe
       {{:https://stackoverflow.com/questions/64663943/how-to-destroy-a-stream-that-was-created-on-a-specific-device}
-       without needing to set the proper context}. *)
+       without needing to set the proper context}. It can also be released eagerly with {!destroy}.
+  *)
+
+  val destroy : t -> unit
+  (** Eagerly destroys the stream: waits for its queued work to complete, releases the kernel
+      arguments and delimited events it retains, then calls
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga244c8833de4596bcd31a06cdf21ee758}
+       cuStreamDestroy}. Idempotent, and safe to race with the GC finalizer: only the first call
+      does anything, and the finalizer covers the non-eager case. Intended e.g. for deterministic
+      teardown in an [at_exit] handler. Unlike the finalizer, errors from the driver are raised
+      (wrap the call if the driver may already be deinitialized). Passing a destroyed stream to any
+      other function in this library raises {!Use_after_free}. *)
 
   val get_context : t -> Context.t
   (** See

@@ -41,6 +41,13 @@ let error_printer = function
 let () = Printexc.register_printer error_printer
 let is_success = function NVRTC_SUCCESS -> true | _ -> false
 
+let version () =
+  let open Ctypes in
+  let major = allocate int 0 and minor = allocate int 0 in
+  let status = Nvrtc_funs.nvrtc_version major minor in
+  if status <> NVRTC_SUCCESS then raise @@ Nvrtc_error { status; message = "nvrtc_version" };
+  (!@major, !@minor)
+
 type compile_to_ptx_result = {
   log : string option;
   ptx : (char Ctypes.ptr[@sexp.opaque]);

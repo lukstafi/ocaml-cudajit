@@ -294,6 +294,39 @@ let test_concurrent_streams () =
 
   Printf.printf "Concurrent streams test completed\n"
 
+let test_stream_destroy () =
+  Printf.printf "\n=== Stream Destroy Tests ===\n";
+  let stream = Stream.create () in
+  let size = 1024 in
+  let dptr = Deviceptr.mem_alloc ~size_in_bytes:(size * 4) in
+  Stream.memset_d32 dptr (Unsigned.UInt32.of_int 7) ~length:size stream;
+  let live_before = Stream.get_total_live_streams () in
+  (* Waits for the queued memset before destroying. *)
+  Stream.destroy stream;
+  let live_after = Stream.get_total_live_streams () in
+  Printf.printf "Eager destroy decrements live streams: %b\n" (live_after = live_before - 1);
+  Stream.destroy stream;
+  Printf.printf "Second destroy is a no-op: %b\n" (Stream.get_total_live_streams () = live_after);
+  let raises_use_after_free name f =
+    match f () with
+    | () -> Printf.printf "%s after destroy: no exception (FAIL)\n" name
+    | exception Use_after_free { func; arg } ->
+        Printf.printf "%s after destroy: Use_after_free { func = %s; arg = %s }\n" name func arg
+  in
+  raises_use_after_free "Stream.memset_d32" (fun () ->
+      Stream.memset_d32 dptr (Unsigned.UInt32.of_int 0) ~length:size stream);
+  raises_use_after_free "Stream.synchronize" (fun () -> Stream.synchronize stream);
+  raises_use_after_free "Stream.is_ready" (fun () -> ignore (Stream.is_ready stream : bool));
+  raises_use_after_free "Stream.get_context" (fun () ->
+      ignore (Stream.get_context stream : Context.t));
+  raises_use_after_free "Delimited_event.record" (fun () ->
+      ignore (Delimited_event.record stream : Delimited_event.t));
+  Deviceptr.mem_free dptr;
+  (* Collect the destroyed stream: the finalizer must not destroy it (or decrement) a second time.
+     Other test streams may be collected too, so only check that the count stays non-negative. *)
+  Gc.full_major ();
+  Printf.printf "Finalizer after destroy is a no-op: %b\n" (Stream.get_total_live_streams () >= 0)
+
 let run_tests () =
   Printf.printf "Starting Stream Module Tests\n\n";
   init ();
@@ -311,6 +344,7 @@ let run_tests () =
     test_kernel_launches ();
     test_stream_queries ();
     test_concurrent_streams ();
+    test_stream_destroy ();
 
     Printf.printf "\nStream Module Tests Completed\n")
   else Printf.printf "No CUDA devices available for stream testing\n"

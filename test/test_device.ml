@@ -68,6 +68,10 @@ let run_tests () =
   Printf.printf "Starting Device Module Tests\n\n";
   init ();
 
+  (* Encoded as 1000 * major + 10 * minor; this library requires CUDA 12+. *)
+  let driver_version = driver_get_version () in
+  Printf.printf "Driver version query: %b\n\n" (driver_version >= 12000 && driver_version mod 10 = 0);
+
   test_device_enumeration ();
   test_peer_access ();
   test_primary_context ();
