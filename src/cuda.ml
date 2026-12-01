@@ -41,12 +41,15 @@ let sexp_of_result = function
   | CUDA_ERROR_JIT_COMPILER_NOT_FOUND -> Sexplib0.Sexp.Atom "CUDA_ERROR_JIT_COMPILER_NOT_FOUND"
   | CUDA_ERROR_UNSUPPORTED_PTX_VERSION -> Sexplib0.Sexp.Atom "CUDA_ERROR_UNSUPPORTED_PTX_VERSION"
   | CUDA_ERROR_JIT_COMPILATION_DISABLED -> Sexplib0.Sexp.Atom "CUDA_ERROR_JIT_COMPILATION_DISABLED"
-  | CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY -> Sexplib0.Sexp.Atom "CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY"
+  | CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY"
   | CUDA_ERROR_UNSUPPORTED_DEVSIDE_SYNC -> Sexplib0.Sexp.Atom "CUDA_ERROR_UNSUPPORTED_DEVSIDE_SYNC"
   | CUDA_ERROR_INVALID_SOURCE -> Sexplib0.Sexp.Atom "CUDA_ERROR_INVALID_SOURCE"
   | CUDA_ERROR_FILE_NOT_FOUND -> Sexplib0.Sexp.Atom "CUDA_ERROR_FILE_NOT_FOUND"
-  | CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND -> Sexplib0.Sexp.Atom "CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND"
-  | CUDA_ERROR_SHARED_OBJECT_INIT_FAILED -> Sexplib0.Sexp.Atom "CUDA_ERROR_SHARED_OBJECT_INIT_FAILED"
+  | CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND"
+  | CUDA_ERROR_SHARED_OBJECT_INIT_FAILED ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_SHARED_OBJECT_INIT_FAILED"
   | CUDA_ERROR_OPERATING_SYSTEM -> Sexplib0.Sexp.Atom "CUDA_ERROR_OPERATING_SYSTEM"
   | CUDA_ERROR_INVALID_HANDLE -> Sexplib0.Sexp.Atom "CUDA_ERROR_INVALID_HANDLE"
   | CUDA_ERROR_ILLEGAL_STATE -> Sexplib0.Sexp.Atom "CUDA_ERROR_ILLEGAL_STATE"
@@ -55,50 +58,63 @@ let sexp_of_result = function
   | CUDA_ERROR_ILLEGAL_ADDRESS -> Sexplib0.Sexp.Atom "CUDA_ERROR_ILLEGAL_ADDRESS"
   | CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES -> Sexplib0.Sexp.Atom "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES"
   | CUDA_ERROR_LAUNCH_TIMEOUT -> Sexplib0.Sexp.Atom "CUDA_ERROR_LAUNCH_TIMEOUT"
-  | CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING -> Sexplib0.Sexp.Atom "CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING"
-  | CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED -> Sexplib0.Sexp.Atom "CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED"
+  | CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_LAUNCH_INCOMPATIBLE_TEXTURING"
+  | CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED"
   | CUDA_ERROR_PEER_ACCESS_NOT_ENABLED -> Sexplib0.Sexp.Atom "CUDA_ERROR_PEER_ACCESS_NOT_ENABLED"
   | CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE -> Sexplib0.Sexp.Atom "CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE"
   | CUDA_ERROR_CONTEXT_IS_DESTROYED -> Sexplib0.Sexp.Atom "CUDA_ERROR_CONTEXT_IS_DESTROYED"
   | CUDA_ERROR_ASSERT -> Sexplib0.Sexp.Atom "CUDA_ERROR_ASSERT"
   | CUDA_ERROR_TOO_MANY_PEERS -> Sexplib0.Sexp.Atom "CUDA_ERROR_TOO_MANY_PEERS"
-  | CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED -> Sexplib0.Sexp.Atom "CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED"
-  | CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED -> Sexplib0.Sexp.Atom "CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED"
+  | CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED"
+  | CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED"
   | CUDA_ERROR_HARDWARE_STACK_ERROR -> Sexplib0.Sexp.Atom "CUDA_ERROR_HARDWARE_STACK_ERROR"
   | CUDA_ERROR_ILLEGAL_INSTRUCTION -> Sexplib0.Sexp.Atom "CUDA_ERROR_ILLEGAL_INSTRUCTION"
   | CUDA_ERROR_MISALIGNED_ADDRESS -> Sexplib0.Sexp.Atom "CUDA_ERROR_MISALIGNED_ADDRESS"
   | CUDA_ERROR_INVALID_ADDRESS_SPACE -> Sexplib0.Sexp.Atom "CUDA_ERROR_INVALID_ADDRESS_SPACE"
   | CUDA_ERROR_INVALID_PC -> Sexplib0.Sexp.Atom "CUDA_ERROR_INVALID_PC"
   | CUDA_ERROR_LAUNCH_FAILED -> Sexplib0.Sexp.Atom "CUDA_ERROR_LAUNCH_FAILED"
-  | CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE -> Sexplib0.Sexp.Atom "CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE"
+  | CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE"
   | CUDA_ERROR_NOT_PERMITTED -> Sexplib0.Sexp.Atom "CUDA_ERROR_NOT_PERMITTED"
   | CUDA_ERROR_NOT_SUPPORTED -> Sexplib0.Sexp.Atom "CUDA_ERROR_NOT_SUPPORTED"
   | CUDA_ERROR_SYSTEM_NOT_READY -> Sexplib0.Sexp.Atom "CUDA_ERROR_SYSTEM_NOT_READY"
   | CUDA_ERROR_SYSTEM_DRIVER_MISMATCH -> Sexplib0.Sexp.Atom "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH"
-  | CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE -> Sexplib0.Sexp.Atom "CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE"
+  | CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE"
   | CUDA_ERROR_MPS_CONNECTION_FAILED -> Sexplib0.Sexp.Atom "CUDA_ERROR_MPS_CONNECTION_FAILED"
   | CUDA_ERROR_MPS_RPC_FAILURE -> Sexplib0.Sexp.Atom "CUDA_ERROR_MPS_RPC_FAILURE"
   | CUDA_ERROR_MPS_SERVER_NOT_READY -> Sexplib0.Sexp.Atom "CUDA_ERROR_MPS_SERVER_NOT_READY"
   | CUDA_ERROR_MPS_MAX_CLIENTS_REACHED -> Sexplib0.Sexp.Atom "CUDA_ERROR_MPS_MAX_CLIENTS_REACHED"
-  | CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED -> Sexplib0.Sexp.Atom "CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED"
+  | CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED"
   | CUDA_ERROR_MPS_CLIENT_TERMINATED -> Sexplib0.Sexp.Atom "CUDA_ERROR_MPS_CLIENT_TERMINATED"
   | CUDA_ERROR_CDP_NOT_SUPPORTED -> Sexplib0.Sexp.Atom "CUDA_ERROR_CDP_NOT_SUPPORTED"
   | CUDA_ERROR_CDP_VERSION_MISMATCH -> Sexplib0.Sexp.Atom "CUDA_ERROR_CDP_VERSION_MISMATCH"
-  | CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED"
-  | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED"
+  | CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED"
+  | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED"
   | CUDA_ERROR_STREAM_CAPTURE_MERGE -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_MERGE"
   | CUDA_ERROR_STREAM_CAPTURE_UNMATCHED -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_UNMATCHED"
   | CUDA_ERROR_STREAM_CAPTURE_UNJOINED -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_UNJOINED"
   | CUDA_ERROR_STREAM_CAPTURE_ISOLATION -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_ISOLATION"
   | CUDA_ERROR_STREAM_CAPTURE_IMPLICIT -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT"
   | CUDA_ERROR_CAPTURED_EVENT -> Sexplib0.Sexp.Atom "CUDA_ERROR_CAPTURED_EVENT"
-  | CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD -> Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD"
+  | CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD"
   | CUDA_ERROR_TIMEOUT -> Sexplib0.Sexp.Atom "CUDA_ERROR_TIMEOUT"
-  | CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE -> Sexplib0.Sexp.Atom "CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE"
+  | CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE ->
+      Sexplib0.Sexp.Atom "CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE"
   | CUDA_ERROR_EXTERNAL_DEVICE -> Sexplib0.Sexp.Atom "CUDA_ERROR_EXTERNAL_DEVICE"
   | CUDA_ERROR_INVALID_CLUSTER_SIZE -> Sexplib0.Sexp.Atom "CUDA_ERROR_INVALID_CLUSTER_SIZE"
   | CUDA_ERROR_UNKNOWN -> Sexplib0.Sexp.Atom "CUDA_ERROR_UNKNOWN"
-  | CUDA_ERROR_UNCATEGORIZED i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "CUDA_ERROR_UNCATEGORIZED"; Sexplib0.Sexp.Atom (Int64.to_string i)]
+  | CUDA_ERROR_UNCATEGORIZED i ->
+      Sexplib0.Sexp.List
+        [ Sexplib0.Sexp.Atom "CUDA_ERROR_UNCATEGORIZED"; Sexplib0.Sexp.Atom (Int64.to_string i) ]
 
 exception Cuda_error of { status : result; message : string }
 exception Use_after_free of { func : string; arg : string }
@@ -126,8 +142,8 @@ let check_freed ~func args =
 (* Finalizers must never raise: an exception escaping a [Gc.finalise] function surfaces at an
    arbitrary allocation point. Owner retention (see [register_context]) normally guarantees a child
    handle is destroyed before its owning context, but at process exit, or when the owner was
-   destroyed out of band, the driver reports one of these statuses -- the handle is already gone,
-   so there is nothing left to release. *)
+   destroyed out of band, the driver reports one of these statuses -- the handle is already gone, so
+   there is nothing left to release. *)
 let ignore_dead_handle thunk =
   try thunk ()
   with
@@ -138,7 +154,8 @@ let ignore_dead_handle thunk =
           | CUDA_ERROR_CONTEXT_IS_DESTROYED );
         _;
       }
-  -> ()
+  ->
+    ()
 
 let init ?(flags = 0) () = check "cu_init" @@ Cuda.cu_init flags
 
@@ -154,10 +171,11 @@ let sexp_of_atomic_bool flag = sexp_of_bool @@ Atomic.get flag
 type deviceptr = Deviceptr of { ptr : memptr; freed : atomic_bool }
 
 let sexp_of_deviceptr (Deviceptr { ptr; freed }) =
-  Sexplib0.Sexp.List [
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "ptr"; sexp_of_memptr ptr];
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "freed"; sexp_of_atomic_bool freed]
-  ]
+  Sexplib0.Sexp.List
+    [
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "ptr"; sexp_of_memptr ptr ];
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "freed"; sexp_of_atomic_bool freed ];
+    ]
 
 (* TODO: check if cuda detects use-after-free, if not consider adding *_safe function variants that
    check the [freed] field. *)
@@ -166,7 +184,8 @@ module Device = struct
   type t = cu_device
 
   let sexp_of_t = function
-    | Cu_device i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "Cu_device"; Sexplib0.Sexp.Atom (Int.to_string i)]
+    | Cu_device i ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Cu_device"; Sexplib0.Sexp.Atom (Int.to_string i) ]
 
   let get_count () =
     let open Ctypes in
@@ -200,7 +219,8 @@ module Device = struct
     | PROHIBITED -> Sexplib0.Sexp.Atom "PROHIBITED"
     | EXCLUSIVE_PROCESS -> Sexplib0.Sexp.Atom "EXCLUSIVE_PROCESS"
     | UNCATEGORIZED i ->
-      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "UNCATEGORIZED"; Sexplib0.Sexp.Atom (Int64.to_string i) ]
+        Sexplib0.Sexp.List
+          [ Sexplib0.Sexp.Atom "UNCATEGORIZED"; Sexplib0.Sexp.Atom (Int64.to_string i) ]
 
   type flush_GPU_direct_RDMA_writes_options = HOST | MEMOPS
 
@@ -215,10 +235,15 @@ module Device = struct
     | CUDA_ARRAY_ACCESS_SUPPORTED of bool
 
   let sexp_of_p2p_attribute = function
-    | PERFORMANCE_RANK i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "PERFORMANCE_RANK"; Sexplib0.Sexp.Atom (Int.to_string i)]
-    | ACCESS_SUPPORTED b -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "ACCESS_SUPPORTED"; sexp_of_bool b]
-    | NATIVE_ATOMIC_SUPPORTED b -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "NATIVE_ATOMIC_SUPPORTED"; sexp_of_bool b]
-    | CUDA_ARRAY_ACCESS_SUPPORTED b -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "CUDA_ARRAY_ACCESS_SUPPORTED"; sexp_of_bool b]
+    | PERFORMANCE_RANK i ->
+        Sexplib0.Sexp.List
+          [ Sexplib0.Sexp.Atom "PERFORMANCE_RANK"; Sexplib0.Sexp.Atom (Int.to_string i) ]
+    | ACCESS_SUPPORTED b ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "ACCESS_SUPPORTED"; sexp_of_bool b ]
+    | NATIVE_ATOMIC_SUPPORTED b ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "NATIVE_ATOMIC_SUPPORTED"; sexp_of_bool b ]
+    | CUDA_ARRAY_ACCESS_SUPPORTED b ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "CUDA_ARRAY_ACCESS_SUPPORTED"; sexp_of_bool b ]
 
   let get_p2p_attributes ~dst ~src =
     let open Ctypes in
@@ -408,41 +433,65 @@ module Device = struct
 
   let sexp_of_attributes attr =
     let open Sexplib0.Sexp in
-    List [
-      List [Atom "name"; Atom attr.name];
-      List [Atom "max_threads_per_block"; Atom (Int.to_string attr.max_threads_per_block)];
-      List [Atom "max_block_dim_x"; Atom (Int.to_string attr.max_block_dim_x)];
-      List [Atom "max_block_dim_y"; Atom (Int.to_string attr.max_block_dim_y)];
-      List [Atom "max_block_dim_z"; Atom (Int.to_string attr.max_block_dim_z)];
-      List [Atom "max_grid_dim_x"; Atom (Int.to_string attr.max_grid_dim_x)];
-      List [Atom "max_grid_dim_y"; Atom (Int.to_string attr.max_grid_dim_y)];
-      List [Atom "max_grid_dim_z"; Atom (Int.to_string attr.max_grid_dim_z)];
-      List [Atom "max_shared_memory_per_block"; Atom (Int.to_string attr.max_shared_memory_per_block)];
-      List [Atom "total_constant_memory"; Atom (Int.to_string attr.total_constant_memory)];
-      List [Atom "warp_size"; Atom (Int.to_string attr.warp_size)];
-      List [Atom "max_pitch"; Atom (Int.to_string attr.max_pitch)];
-      List [Atom "max_registers_per_block"; Atom (Int.to_string attr.max_registers_per_block)];
-      List [Atom "clock_rate"; Atom (Int.to_string attr.clock_rate)];
-      List [Atom "texture_alignment"; Atom (Int.to_string attr.texture_alignment)];
-      List [Atom "multiprocessor_count"; Atom (Int.to_string attr.multiprocessor_count)];
-      List [Atom "kernel_exec_timeout"; sexp_of_bool attr.kernel_exec_timeout];
-      List [Atom "integrated"; sexp_of_bool attr.integrated];
-      List [Atom "can_map_host_memory"; sexp_of_bool attr.can_map_host_memory];
-      List [Atom "compute_mode"; sexp_of_computemode attr.compute_mode];
-      List [Atom "gpu_direct_rdma_flush_writes_options"; sexp_of_list sexp_of_flush_GPU_direct_RDMA_writes_options attr.gpu_direct_rdma_flush_writes_options];
-      List [Atom "gpu_direct_rdma_writes_ordering"; sexp_of_bool attr.gpu_direct_rdma_writes_ordering];
-      List [Atom "mempool_supported_handle_types"; sexp_of_list sexp_of_mem_allocation_handle_type attr.mempool_supported_handle_types];
-      List [Atom "cluster_launch"; sexp_of_bool attr.cluster_launch];
-      List [Atom "deferred_mapping_cuda_array_supported"; sexp_of_bool attr.deferred_mapping_cuda_array_supported];
-      List [Atom "can_use_64_bit_stream_mem_ops"; sexp_of_bool attr.can_use_64_bit_stream_mem_ops];
-      List [Atom "can_use_stream_wait_value_nor"; sexp_of_bool attr.can_use_stream_wait_value_nor];
-      List [Atom "dma_buf_supported"; sexp_of_bool attr.dma_buf_supported];
-      List [Atom "ipc_event_supported"; sexp_of_bool attr.ipc_event_supported];
-      List [Atom "mem_sync_domain_count"; Atom (Int.to_string attr.mem_sync_domain_count)];
-      List [Atom "tensor_map_access_supported"; sexp_of_bool attr.tensor_map_access_supported];
-      List [Atom "unified_function_pointers"; sexp_of_bool attr.unified_function_pointers];
-      List [Atom "multicast_supported"; sexp_of_bool attr.multicast_supported]
-    ]
+    List
+      [
+        List [ Atom "name"; Atom attr.name ];
+        List [ Atom "max_threads_per_block"; Atom (Int.to_string attr.max_threads_per_block) ];
+        List [ Atom "max_block_dim_x"; Atom (Int.to_string attr.max_block_dim_x) ];
+        List [ Atom "max_block_dim_y"; Atom (Int.to_string attr.max_block_dim_y) ];
+        List [ Atom "max_block_dim_z"; Atom (Int.to_string attr.max_block_dim_z) ];
+        List [ Atom "max_grid_dim_x"; Atom (Int.to_string attr.max_grid_dim_x) ];
+        List [ Atom "max_grid_dim_y"; Atom (Int.to_string attr.max_grid_dim_y) ];
+        List [ Atom "max_grid_dim_z"; Atom (Int.to_string attr.max_grid_dim_z) ];
+        List
+          [
+            Atom "max_shared_memory_per_block";
+            Atom (Int.to_string attr.max_shared_memory_per_block);
+          ];
+        List [ Atom "total_constant_memory"; Atom (Int.to_string attr.total_constant_memory) ];
+        List [ Atom "warp_size"; Atom (Int.to_string attr.warp_size) ];
+        List [ Atom "max_pitch"; Atom (Int.to_string attr.max_pitch) ];
+        List [ Atom "max_registers_per_block"; Atom (Int.to_string attr.max_registers_per_block) ];
+        List [ Atom "clock_rate"; Atom (Int.to_string attr.clock_rate) ];
+        List [ Atom "texture_alignment"; Atom (Int.to_string attr.texture_alignment) ];
+        List [ Atom "multiprocessor_count"; Atom (Int.to_string attr.multiprocessor_count) ];
+        List [ Atom "kernel_exec_timeout"; sexp_of_bool attr.kernel_exec_timeout ];
+        List [ Atom "integrated"; sexp_of_bool attr.integrated ];
+        List [ Atom "can_map_host_memory"; sexp_of_bool attr.can_map_host_memory ];
+        List [ Atom "compute_mode"; sexp_of_computemode attr.compute_mode ];
+        List
+          [
+            Atom "gpu_direct_rdma_flush_writes_options";
+            sexp_of_list sexp_of_flush_GPU_direct_RDMA_writes_options
+              attr.gpu_direct_rdma_flush_writes_options;
+          ];
+        List
+          [
+            Atom "gpu_direct_rdma_writes_ordering";
+            sexp_of_bool attr.gpu_direct_rdma_writes_ordering;
+          ];
+        List
+          [
+            Atom "mempool_supported_handle_types";
+            sexp_of_list sexp_of_mem_allocation_handle_type attr.mempool_supported_handle_types;
+          ];
+        List [ Atom "cluster_launch"; sexp_of_bool attr.cluster_launch ];
+        List
+          [
+            Atom "deferred_mapping_cuda_array_supported";
+            sexp_of_bool attr.deferred_mapping_cuda_array_supported;
+          ];
+        List
+          [ Atom "can_use_64_bit_stream_mem_ops"; sexp_of_bool attr.can_use_64_bit_stream_mem_ops ];
+        List
+          [ Atom "can_use_stream_wait_value_nor"; sexp_of_bool attr.can_use_stream_wait_value_nor ];
+        List [ Atom "dma_buf_supported"; sexp_of_bool attr.dma_buf_supported ];
+        List [ Atom "ipc_event_supported"; sexp_of_bool attr.ipc_event_supported ];
+        List [ Atom "mem_sync_domain_count"; Atom (Int.to_string attr.mem_sync_domain_count) ];
+        List [ Atom "tensor_map_access_supported"; sexp_of_bool attr.tensor_map_access_supported ];
+        List [ Atom "unified_function_pointers"; sexp_of_bool attr.unified_function_pointers ];
+        List [ Atom "multicast_supported"; sexp_of_bool attr.multicast_supported ];
+      ]
 
   let get_attributes device =
     let open Ctypes in
@@ -1197,10 +1246,11 @@ type lifetime = Remember : 'a -> lifetime
 type delimited_event = { event : cu_event; mutable is_released : bool }
 
 let sexp_of_delimited_event { event; is_released } =
-  Sexplib0.Sexp.List [
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "event"; sexp_of_cu_event event];
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "is_released"; sexp_of_bool is_released]
-  ]
+  Sexplib0.Sexp.List
+    [
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "event"; sexp_of_cu_event event ];
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "is_released"; sexp_of_bool is_released ];
+    ]
 
 let destroy_event event = check "cu_event_destroy" @@ Cuda.cu_event_destroy event
 let sexp_of_cu_stream (cu_stream : cu_stream) = sexp_of_voidp @@ Ctypes.to_voidp cu_stream
@@ -1219,12 +1269,15 @@ type stream = {
          replay still needs). *)
 }
 
-let sexp_of_stream { args_lifetimes = _; owned_events; stream; keep_ctx_alive = _; capture_baseline = _ } =
-  Sexplib0.Sexp.List [
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "args_lifetimes"; Sexplib0.Sexp.Atom "<opaque>"];
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "owned_events"; sexp_of_list sexp_of_delimited_event owned_events];
-    Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "stream"; sexp_of_cu_stream stream]
-  ]
+let sexp_of_stream
+    { args_lifetimes = _; owned_events; stream; keep_ctx_alive = _; capture_baseline = _ } =
+  Sexplib0.Sexp.List
+    [
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "args_lifetimes"; Sexplib0.Sexp.Atom "<opaque>" ];
+      Sexplib0.Sexp.List
+        [ Sexplib0.Sexp.Atom "owned_events"; sexp_of_list sexp_of_delimited_event owned_events ];
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "stream"; sexp_of_cu_stream stream ];
+    ]
 
 let get_stream_context stream =
   let open Ctypes in
@@ -1275,8 +1328,8 @@ let no_stream =
 
 (* Contexts created by this library are destroyed by a [Gc.finalise] finalizer attached to the
    specific OCaml value returned by [Context.create] / [Context.get_primary]. Dependent resources
-   (streams, events, modules) must keep that exact value reachable: [Gc.finalise] guarantees a
-   value referenced by a live (or not-yet-finalized) value is not finalized before it, so retention
+   (streams, events, modules) must keep that exact value reachable: [Gc.finalise] guarantees a value
+   referenced by a live (or not-yet-finalized) value is not finalized before it, so retention
    ensures [cuCtxDestroy] cannot invalidate child handles that still have their own finalizers
    pending. [cu_ctx_get_current] only yields a fresh wrapper that does not carry the finalizer, so
    this registry maps raw context addresses back to the registered values. Entries are weak so the
@@ -1591,11 +1644,10 @@ let get_size_in_bytes ?kind ?length ?size_in_bytes provenance =
 
 module Deviceptr = struct
   type t = deviceptr
-  type region = { base: t; offset_bytes: int }
+  type region = { base : t; offset_bytes : int }
 
   let offset ptr ~bytes = { base = ptr; offset_bytes = bytes }
   let region_of ptr = { base = ptr; offset_bytes = 0 }
-
   let sexp_of_t = sexp_of_deviceptr
 
   let equal (Deviceptr { ptr = ptr1; freed = _ }) (Deviceptr { ptr = ptr2; freed = _ }) =
@@ -1661,8 +1713,8 @@ module Deviceptr = struct
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed })
-      ~dst_ctx ~src:(Deviceptr { ptr = src; freed = src_freed }) ~src_ctx () =
+      ~dst:(Deviceptr { ptr = dst; freed = dst_freed }) ~dst_ctx
+      ~src:(Deviceptr { ptr = src; freed = src_freed }) ~src_ctx () =
     check_freed ~func:"Deviceptr.memcpy_peer" [ ("dst", dst_freed); ("src", src_freed) ];
     let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer" in
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
@@ -1712,14 +1764,13 @@ module Host_memory = struct
     (elem_bytes, total_bytes / elem_bytes)
 
   let register_unsafe ?(flags = []) ~ptr ~size_in_bytes () =
-    if size_in_bytes < 0 then
-      invalid_arg "Cuda.Host_memory.register_unsafe: negative size_in_bytes";
+    if size_in_bytes < 0 then invalid_arg "Cuda.Host_memory.register_unsafe: negative size_in_bytes";
     check "cu_mem_host_register"
-    @@ Cuda.cu_mem_host_register ptr (Unsigned.Size_t.of_int size_in_bytes)
+    @@ Cuda.cu_mem_host_register ptr
+         (Unsigned.Size_t.of_int size_in_bytes)
          (uint_of_register_flags flags)
 
-  let unregister_unsafe ~ptr =
-    check "cu_mem_host_unregister" @@ Cuda.cu_mem_host_unregister ptr
+  let unregister_unsafe ~ptr = check "cu_mem_host_unregister" @@ Cuda.cu_mem_host_unregister ptr
 
   let register ?(flags = []) ?(host_offset = 0) ?length arr =
     let elem_bytes, total_elems = elem_count arr in
@@ -1736,7 +1787,8 @@ module Host_memory = struct
     let ptr = host_ptr_at ~elem_bytes ~host_offset arr in
     let size_in_bytes = len * elem_bytes in
     let status =
-      Cuda.cu_mem_host_register ptr (Unsigned.Size_t.of_int size_in_bytes)
+      Cuda.cu_mem_host_register ptr
+        (Unsigned.Size_t.of_int size_in_bytes)
         (uint_of_register_flags flags)
     in
     (* Keep the OCaml bigarray alive across the unlocked FFI call. *)
@@ -1761,8 +1813,8 @@ module Module = struct
   type func = {
     func : cu_function;
     keep_module_alive : t;
-        (* Retains the module that owns [func], so [cuModuleUnload] cannot run while the function
-           is still in use (issue #13). The module's finalizer in turn retains the context. *)
+        (* Retains the module that owns [func], so [cuModuleUnload] cannot run while the function is
+           still in use (issue #13). The module's finalizer in turn retains the context. *)
   }
   [@@warning "-69" (* [keep_module_alive] is never read: it exists only for retention. *)]
 
@@ -1839,20 +1891,41 @@ module Module = struct
     | POSITION_INDEPENDENT_CODE of bool
 
   let sexp_of_jit_option = function
-    | MAX_REGISTERS i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "MAX_REGISTERS"; Sexplib0.Sexp.Atom (Int.to_string i)]
-    | THREADS_PER_BLOCK i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "THREADS_PER_BLOCK"; Sexplib0.Sexp.Atom (Int.to_string i)]
-    | WALL_TIME { milliseconds } -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "WALL_TIME"; Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "milliseconds"; Sexplib0.Sexp.Atom (Float.to_string milliseconds)]]
-    | INFO_LOG_BUFFER _ -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "INFO_LOG_BUFFER"; Sexplib0.Sexp.Atom "<opaque>"]
-    | ERROR_LOG_BUFFER _ -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "ERROR_LOG_BUFFER"; Sexplib0.Sexp.Atom "<opaque>"]
-    | OPTIMIZATION_LEVEL i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "OPTIMIZATION_LEVEL"; Sexplib0.Sexp.Atom (Int.to_string i)]
+    | MAX_REGISTERS i ->
+        Sexplib0.Sexp.List
+          [ Sexplib0.Sexp.Atom "MAX_REGISTERS"; Sexplib0.Sexp.Atom (Int.to_string i) ]
+    | THREADS_PER_BLOCK i ->
+        Sexplib0.Sexp.List
+          [ Sexplib0.Sexp.Atom "THREADS_PER_BLOCK"; Sexplib0.Sexp.Atom (Int.to_string i) ]
+    | WALL_TIME { milliseconds } ->
+        Sexplib0.Sexp.List
+          [
+            Sexplib0.Sexp.Atom "WALL_TIME";
+            Sexplib0.Sexp.List
+              [
+                Sexplib0.Sexp.Atom "milliseconds"; Sexplib0.Sexp.Atom (Float.to_string milliseconds);
+              ];
+          ]
+    | INFO_LOG_BUFFER _ ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "INFO_LOG_BUFFER"; Sexplib0.Sexp.Atom "<opaque>" ]
+    | ERROR_LOG_BUFFER _ ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "ERROR_LOG_BUFFER"; Sexplib0.Sexp.Atom "<opaque>" ]
+    | OPTIMIZATION_LEVEL i ->
+        Sexplib0.Sexp.List
+          [ Sexplib0.Sexp.Atom "OPTIMIZATION_LEVEL"; Sexplib0.Sexp.Atom (Int.to_string i) ]
     | TARGET_FROM_CUCONTEXT -> Sexplib0.Sexp.Atom "TARGET_FROM_CUCONTEXT"
-    | TARGET t -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "TARGET"; sexp_of_jit_target t]
-    | FALLBACK_STRATEGY f -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "FALLBACK_STRATEGY"; sexp_of_jit_fallback f]
-    | GENERATE_DEBUG_INFO b -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "GENERATE_DEBUG_INFO"; sexp_of_bool b]
-    | LOG_VERBOSE b -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "LOG_VERBOSE"; sexp_of_bool b]
-    | GENERATE_LINE_INFO b -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "GENERATE_LINE_INFO"; sexp_of_bool b]
-    | CACHE_MODE c -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "CACHE_MODE"; sexp_of_jit_cache_mode c]
-    | POSITION_INDEPENDENT_CODE b -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "POSITION_INDEPENDENT_CODE"; sexp_of_bool b]
+    | TARGET t -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "TARGET"; sexp_of_jit_target t ]
+    | FALLBACK_STRATEGY f ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "FALLBACK_STRATEGY"; sexp_of_jit_fallback f ]
+    | GENERATE_DEBUG_INFO b ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "GENERATE_DEBUG_INFO"; sexp_of_bool b ]
+    | LOG_VERBOSE b -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "LOG_VERBOSE"; sexp_of_bool b ]
+    | GENERATE_LINE_INFO b ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "GENERATE_LINE_INFO"; sexp_of_bool b ]
+    | CACHE_MODE c ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "CACHE_MODE"; sexp_of_jit_cache_mode c ]
+    | POSITION_INDEPENDENT_CODE b ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "POSITION_INDEPENDENT_CODE"; sexp_of_bool b ]
 
   let cu_jit_target_of = function
     | COMPUTE_30 -> CU_TARGET_COMPUTE_30
@@ -1990,12 +2063,12 @@ module Module = struct
       !@cu_mod
     in
     (* The driver's JIT rejects PTX assembled by an nvrtc newer than the driver
-       (CUDA_ERROR_UNSUPPORTED_PTX_VERSION): e.g. nvrtc 13.3 emits [.version 9.3], which a CUDA
-       13.0 driver does not accept. Kernels rarely use ISA features newer than what they were
-       compiled for, so retry with the [.version M.m] header downgraded in place (digit for digit
-       — the buffer length never changes) before giving up. On success the buffer keeps the
-       version that loaded; on any failure the original header is restored so callers see the
-       PTX exactly as nvrtc produced it. *)
+       (CUDA_ERROR_UNSUPPORTED_PTX_VERSION): e.g. nvrtc 13.3 emits [.version 9.3], which a CUDA 13.0
+       driver does not accept. Kernels rarely use ISA features newer than what they were compiled
+       for, so retry with the [.version M.m] header downgraded in place (digit for digit — the
+       buffer length never changes) before giving up. On success the buffer keeps the version that
+       loaded; on any failure the original header is restored so callers see the PTX exactly as
+       nvrtc produced it. *)
     let version_field_offset () =
       let limit = min ptx.Nvrtc.ptx_length 512 in
       let key = ".version " in
@@ -2039,8 +2112,7 @@ module Module = struct
                     set off mj;
                     set (off + 2) mn;
                     try load () with
-                    | Cuda_error { status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION; _ } ->
-                        attempt rest
+                    | Cuda_error { status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION; _ } -> attempt rest
                     | e ->
                         restore ();
                         raise e)
@@ -2191,19 +2263,27 @@ module Stream = struct
     | Double of float
 
   let sexp_of_kernel_param = function
-    | Tensor t -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "Tensor"; Deviceptr.sexp_of_t t]
+    | Tensor t -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Tensor"; Deviceptr.sexp_of_t t ]
     | Tensor_at { Deviceptr.base; offset_bytes } ->
-        Sexplib0.Sexp.List [
-          Sexplib0.Sexp.Atom "Tensor_at";
-          Sexplib0.Sexp.List [
-            Deviceptr.sexp_of_t base;
-            Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "offset_bytes"; Sexplib0.Sexp.Atom (Int.to_string offset_bytes)]
+        Sexplib0.Sexp.List
+          [
+            Sexplib0.Sexp.Atom "Tensor_at";
+            Sexplib0.Sexp.List
+              [
+                Deviceptr.sexp_of_t base;
+                Sexplib0.Sexp.List
+                  [
+                    Sexplib0.Sexp.Atom "offset_bytes";
+                    Sexplib0.Sexp.Atom (Int.to_string offset_bytes);
+                  ];
+              ];
           ]
-        ]
-    | Int i -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "Int"; Sexplib0.Sexp.Atom (Int.to_string i)]
-    | Size_t s -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "Size_t"; sexp_of_size_t s]
-    | Single f -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "Single"; Sexplib0.Sexp.Atom (Float.to_string f)]
-    | Double f -> Sexplib0.Sexp.List [Sexplib0.Sexp.Atom "Double"; Sexplib0.Sexp.Atom (Float.to_string f)]
+    | Int i -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Int"; Sexplib0.Sexp.Atom (Int.to_string i) ]
+    | Size_t s -> Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Size_t"; sexp_of_size_t s ]
+    | Single f ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Single"; Sexplib0.Sexp.Atom (Float.to_string f) ]
+    | Double f ->
+        Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "Double"; Sexplib0.Sexp.Atom (Float.to_string f) ]
 
   let no_stream = no_stream
 
@@ -2281,11 +2361,11 @@ module Stream = struct
   let get_total_live_streams () = Atomic.get total_live_streams
 
   let destroy stream =
-    (* Decrement first: when the finalizer swallows a dead-handle error raised below, the stream
-       is gone regardless and must not stay counted as live. *)
+    (* Decrement first: when the finalizer swallows a dead-handle error raised below, the stream is
+       gone regardless and must not stay counted as live. *)
     Atomic.decr total_live_streams;
-    (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must
-       stay alive until all queued GPU work completes. Synchronize first, then release. *)
+    (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
+       until all queued GPU work completes. Synchronize first, then release. *)
     (try check "cu_stream_synchronize" @@ Cuda.cu_stream_synchronize stream.stream
      with Cuda_error _ -> ());
     release_stream stream;
@@ -2355,8 +2435,8 @@ module Stream = struct
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed })
-      ~dst_ctx ~src:(Deviceptr { ptr = src; freed = src_freed }) ~src_ctx stream =
+      ~dst:(Deviceptr { ptr = dst; freed = dst_freed }) ~dst_ctx
+      ~src:(Deviceptr { ptr = src; freed = src_freed }) ~src_ctx stream =
     check_freed ~func:"Stream.memcpy_peer" [ ("dst", dst_freed); ("src", src_freed) ];
     let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer_async" in
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
@@ -2508,9 +2588,8 @@ end
 
 module Delimited_event = struct
   type t = delimited_event
-  
-  let sexp_of_t = sexp_of_delimited_event
 
+  let sexp_of_t = sexp_of_delimited_event
   let query event = if event.is_released then true else Event.query event.event
 
   let record ?blocking_sync ?interprocess ?external_ stream =
@@ -2544,7 +2623,8 @@ module Graph = struct
                executable graph. *)
       }
 
-  type exec = Exec of { exec : cu_graph_exec; destroyed : atomic_bool; captured_lifetimes : lifetime list }
+  type exec =
+    | Exec of { exec : cu_graph_exec; destroyed : atomic_bool; captured_lifetimes : lifetime list }
 
   let sexp_of_cu_graph (graph : cu_graph) = sexp_of_voidp @@ Ctypes.to_voidp graph
   let sexp_of_cu_graph_exec (exec : cu_graph_exec) = sexp_of_voidp @@ Ctypes.to_voidp exec
@@ -2584,10 +2664,11 @@ module Graph = struct
     if Atomic.compare_and_set destroyed false true then
       check "cu_graph_destroy" @@ Cuda.cu_graph_destroy graph
 
-  (* The records consed onto [args_lifetimes] since the [baseline] snapshot: the operations
-     captured between [begin_capture] and [end_capture]. *)
+  (* The records consed onto [args_lifetimes] since the [baseline] snapshot: the operations captured
+     between [begin_capture] and [end_capture]. *)
   let rec lifetimes_since baseline l =
-    if l == baseline then [] else match l with [] -> [] | r :: tl -> r :: lifetimes_since baseline tl
+    if l == baseline then []
+    else match l with [] -> [] | r :: tl -> r :: lifetimes_since baseline tl
 
   let end_capture stream =
     let open Ctypes in
@@ -2640,11 +2721,7 @@ module Graph = struct
        through it, the captured operations' resources — while the launch is still pending. *)
     stream.args_lifetimes <- Remember exec_value :: stream.args_lifetimes
 
-  type mem_attribute =
-    | USED_MEM_CURRENT
-    | USED_MEM_HIGH
-    | RESERVED_MEM_CURRENT
-    | RESERVED_MEM_HIGH
+  type mem_attribute = USED_MEM_CURRENT | USED_MEM_HIGH | RESERVED_MEM_CURRENT | RESERVED_MEM_HIGH
 
   let sexp_of_mem_attribute = function
     | USED_MEM_CURRENT -> Sexplib0.Sexp.Atom "USED_MEM_CURRENT"

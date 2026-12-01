@@ -1,7 +1,6 @@
-(* Stream-ordered memory pool and graph-allocator statistics.
-   Allocates and frees asynchronously and verifies that the byte-count readings
-   and release-threshold behavior move as the CUDA driver documents, printing
-   only device-independent claims. *)
+(* Stream-ordered memory pool and graph-allocator statistics. Allocates and frees asynchronously and
+   verifies that the byte-count readings and release-threshold behavior move as the CUDA driver
+   documents, printing only device-independent claims. *)
 
 let failures = ref 0
 
@@ -52,8 +51,7 @@ let () =
        ]);
 
   (* Initial state before any async or graph allocation in this process. *)
-  check "initial release threshold is 0"
-    (U64.equal (pool_attr default_pool RELEASE_THRESHOLD) zero);
+  check "initial release threshold is 0" (U64.equal (pool_attr default_pool RELEASE_THRESHOLD) zero);
   check "initial current pool threshold matches default"
     (U64.equal (pool_attr current_pool RELEASE_THRESHOLD) zero);
   check "initial pool used current is 0" (U64.equal (pool_attr default_pool USED_MEM_CURRENT) zero);
@@ -67,8 +65,8 @@ let () =
 
   (* 1. Default threshold (0): a 4 MiB async allocation (a multiple of the 2 MiB granularity)
      reports exact USED_MEM_CURRENT = 4 MiB, while RESERVED_MEM_CURRENT holds at least the
-     allocation in OS backing chunks; async free + sync releases the backing memory below the
-     peak reservation (0 B on Linux) while preserving both high-water marks. *)
+     allocation in OS backing chunks; async free + sync releases the backing memory below the peak
+     reservation (0 B on Linux) while preserving both high-water marks. *)
   let p1 = Cu.Stream.mem_alloc stream ~size_in_bytes:alloc_bytes in
   Cu.Stream.synchronize stream;
   let used_alloc = pool_attr default_pool USED_MEM_CURRENT in
@@ -98,9 +96,9 @@ let () =
     (U64.compare (pool_attr default_pool RESERVED_MEM_HIGH) reserved_high_alloc >= 0);
 
   (* 2. Release threshold configuration: finite value, UINT64_MAX retention, and restoration to 0.
-     When threshold = UINT64_MAX, held backing memory can never exceed the threshold, so free +
-     sync retains backing memory strictly above the threshold-0 post-free reading; lowering the
-     threshold back to 0 and synchronizing releases it again. *)
+     When threshold = UINT64_MAX, held backing memory can never exceed the threshold, so free + sync
+     retains backing memory strictly above the threshold-0 post-free reading; lowering the threshold
+     back to 0 and synchronizing releases it again. *)
   Cu.Mem_pool.set_release_threshold default_pool alloc_u64;
   check "release threshold reads back finite byte count"
     (U64.equal (pool_attr default_pool RELEASE_THRESHOLD) alloc_u64);
@@ -132,10 +130,10 @@ let () =
   check "after lowering threshold to 0 + sync: pool reserved returned to 0"
     (U64.equal reserved_after_lower zero);
 
-  (* 3. Graph asynchronous allocator statistics.
-     Unlike the stream pool, CUDA's graph allocator rounds mapped blocks to its internal chunk
-     granularity (32 MiB on CUDA 13.5 / RTX 5070 Ti), so USED_MEM_CURRENT is checked to cover the
-     requested bytes and grow strictly when a second allocation pushes past the first chunk. *)
+  (* 3. Graph asynchronous allocator statistics. Unlike the stream pool, CUDA's graph allocator
+     rounds mapped blocks to its internal chunk granularity (32 MiB on CUDA 13.5 / RTX 5070 Ti), so
+     USED_MEM_CURRENT is checked to cover the requested bytes and grow strictly when a second
+     allocation pushes past the first chunk. *)
   check "initial graph used current is 0" (U64.equal (graph_attr USED_MEM_CURRENT) zero);
   check "initial graph used high is 0" (U64.equal (graph_attr USED_MEM_HIGH) zero);
   check "initial graph reserved current is 0" (U64.equal (graph_attr RESERVED_MEM_CURRENT) zero);
@@ -190,8 +188,8 @@ let () =
 
   (* Free the graph allocations and destroy the executable graphs. CUDA's graph allocator retains
      its cached backing blocks until cuDeviceGraphMemTrim is called (the retention measured in
-     lukstafi/ocannl-staging#2157), so RESERVED_MEM_CURRENT stays non-zero and high-water marks
-     stay at least the peak footprint. *)
+     lukstafi/ocannl-staging#2157), so RESERVED_MEM_CURRENT stays non-zero and high-water marks stay
+     at least the peak footprint. *)
   Cu.Stream.mem_free stream gp2;
   Cu.Stream.mem_free stream gp1;
   Cu.Stream.synchronize stream;

@@ -1754,7 +1754,6 @@ module Types (T : Ctypes.TYPE) = struct
   let cu_event_wait_external = T.constant "CU_EVENT_WAIT_EXTERNAL" T.int64_t
   let cu_event_record_default = T.constant "CU_EVENT_RECORD_DEFAULT" T.int64_t
   let cu_event_record_external = T.constant "CU_EVENT_RECORD_EXTERNAL" T.int64_t
-
   let cu_occupancy_default = T.constant "CU_OCCUPANCY_DEFAULT" T.int64_t
 
   let cu_occupancy_disable_caching_override =
@@ -1764,7 +1763,6 @@ module Types (T : Ctypes.TYPE) = struct
   let cu_memhostregister_devicemap = T.constant "CU_MEMHOSTREGISTER_DEVICEMAP" T.int64_t
   let cu_memhostregister_iomemory = T.constant "CU_MEMHOSTREGISTER_IOMEMORY" T.int64_t
   let cu_memhostregister_read_only = T.constant "CU_MEMHOSTREGISTER_READ_ONLY" T.int64_t
-
   let cu_stream_capture_mode_global = T.constant "CU_STREAM_CAPTURE_MODE_GLOBAL" T.int64_t
 
   let cu_stream_capture_mode_thread_local =
@@ -1801,9 +1799,7 @@ module Types (T : Ctypes.TYPE) = struct
         (CU_MEMPOOL_ATTR_USED_MEM_HIGH, cu_mempool_attr_used_mem_high);
       ]
 
-  let cu_graph_mem_attr_used_mem_current =
-    T.constant "CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT" T.int64_t
-
+  let cu_graph_mem_attr_used_mem_current = T.constant "CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT" T.int64_t
   let cu_graph_mem_attr_used_mem_high = T.constant "CU_GRAPH_MEM_ATTR_USED_MEM_HIGH" T.int64_t
 
   let cu_graph_mem_attr_reserved_mem_current =

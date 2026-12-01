@@ -1,6 +1,6 @@
 (* Occupancy queries: how many blocks of a given size fit on a multiprocessor. The numbers are
-   device-specific, so the test checks the invariants that hold on every device rather than the
-   raw values. *)
+   device-specific, so the test checks the invariants that hold on every device rather than the raw
+   values. *)
 
 let kernel =
   {|
@@ -73,9 +73,9 @@ let () =
       (holds
          (occupancy ~dynamic_smem_bytes:(2 * props.max_shared_memory_per_multiprocessor) 128 = 0
          && occupancy (2 * props.max_threads_per_block) = 0));
-    (* DISABLE_CACHING_OVERRIDE only suppresses a recalculation that raises the reported
-       occupancy, so the flagged count never exceeds the default one. On a device where global
-       caching does not affect occupancy the two coincide. *)
+    (* DISABLE_CACHING_OVERRIDE only suppresses a recalculation that raises the reported occupancy,
+       so the flagged count never exceeds the default one. On a device where global caching does not
+       affect occupancy the two coincide. *)
     let flagged block_size =
       Cu.Module.max_active_blocks_per_multiprocessor
         ~flags:[ Cu.Module.DISABLE_CACHING_OVERRIDE ]
@@ -117,8 +117,8 @@ let () =
     (* 2.0 *. 3.0 is exact in binary32, so an equality test is safe here. *)
     ignore (holds (Host.get hBuf [| 0 |] = 6.0 && Host.get hBuf [| size - 1 |] = 6.0) : bool);
     (* The same launch driven entirely by the suggested configuration. Its shared memory request
-       scales with the block size, which the fixed-size query cannot express; at these sizes the
-       few kilobytes involved are not what limits residency anyway. *)
+       scales with the block size, which the fixed-size query cannot express; at these sizes the few
+       kilobytes involved are not what limits residency anyway. *)
     let sug_size = suggested.min_grid_size * suggested.block_size in
     let hSug = Host.init Bigarray.Float32 Bigarray.C_layout [| sug_size |] (fun _ -> 2.0) in
     let dSug = Cu.Deviceptr.alloc_and_memcpy hSug in

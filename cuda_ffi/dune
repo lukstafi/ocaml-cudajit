@@ -23,6 +23,7 @@
 ; the directives with empty archives placed, like the cuda_path_link junction,
 ; under %LOCALAPPDATA%. The extra -L search path is written to
 ; cuda-compat-libs.txt ("." where nothing is needed).
+
 (rule
  (target empty-archive.lib)
  (action
