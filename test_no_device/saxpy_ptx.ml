@@ -26,7 +26,7 @@ let compilation () =
   Format.printf "PTX: %s%!"
   @@ Str.global_replace
        (Str.regexp
-          {|CL-[0-9]+\|release [0-9]+\.[0-9]+\|V[0-9]+\.[0-9]+\.[0-9]+\|NVVM [0-9]+\.[0-9]+\.[0-9]+\|\.version [0-9]+\.[0-9]+\|\.target sm_[0-9]+|})
+          {|CL-[0-9]+\|UNKNOWN\|release [0-9]+\.[0-9]+\|V[0-9]+\.[0-9]+\.[0-9]+\|NVVM [0-9]+\.[0-9]+\.[0-9]+\|\.version [0-9]+\.[0-9]+\|\.target sm_[0-9]+|})
        "NNN"
   @@ Nvrtc.string_from_ptx prog
 
@@ -59,10 +59,13 @@ let half_precision_compilation () =
   Format.printf "PTX: %s%!"
   @@ Str.global_replace
        (Str.regexp
-          {|CL-[0-9]+\|release [0-9]+\.[0-9]+\|V[0-9]+\.[0-9]+\.[0-9]+\|NVVM [0-9]+\.[0-9]+\.[0-9]+\|\.version [0-9]+\.[0-9]+\|\.target sm_[0-9]+|})
+          {|CL-[0-9]+\|UNKNOWN\|release [0-9]+\.[0-9]+\|V[0-9]+\.[0-9]+\.[0-9]+\|NVVM [0-9]+\.[0-9]+\.[0-9]+\|\.version [0-9]+\.[0-9]+\|\.target sm_[0-9]+|})
        "NNN"
   @@ Nvrtc.string_from_ptx prog
 
 let () =
+  (* NVRTC is the library under test here; checking its version query needs no GPU. *)
+  let major, minor = Nvrtc.version () in
+  Format.printf "NVRTC version query: %b\n%!" (major >= 11 && minor >= 0);
   compilation ();
   half_precision_compilation ()

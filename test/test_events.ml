@@ -148,13 +148,15 @@ let test_delimited_events () =
   (* Launch some work *)
   Stream.memset_d32 dptr (Unsigned.UInt32.of_int 0xDEADBEEF) ~length:size stream;
 
-  (* Query event status *)
-  let ready = Delimited_event.query delimited_event in
-  Printf.printf "Delimited event ready: %b\n" ready;
+  (* Query event status. The record is asynchronous, so before synchronizing the answer depends on
+     GPU timing: exercise the query without asserting its result. *)
+  ignore (Delimited_event.query delimited_event : bool);
+  Printf.printf "Queried delimited event before sync\n";
 
   (* Synchronize the event *)
   Delimited_event.synchronize delimited_event;
   Printf.printf "Synchronized delimited event\n";
+  Printf.printf "Delimited event ready after sync: %b\n" (Delimited_event.query delimited_event);
 
   (* Check if released after synchronization *)
   let released_after_sync = Delimited_event.is_released delimited_event in
