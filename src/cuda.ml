@@ -2275,10 +2275,16 @@ module Stream = struct
         else if Atomic.compare_and_set stream.async_frees n (n + 1) then true
         else enter ()
       in
-      if enter () then
-        Fun.protect
-          ~finally:(fun () -> Atomic.decr stream.async_frees)
-          (fun () -> check "cu_mem_free_async" @@ Cuda.cu_mem_free_async ptr stream.stream)
+      if enter () then (
+        (* Only the driver call is inside the gate: [check] runs the user's [cuda_call_hook], which
+           could call [destroy] on this stream and would then wait on the gate forever. *)
+        match Cuda.cu_mem_free_async ptr stream.stream with
+        | status ->
+            Atomic.decr stream.async_frees;
+            check "cu_mem_free_async" status
+        | exception e ->
+            Atomic.decr stream.async_frees;
+            raise e)
       else
         (* The allocation outlives its stream (an eager [destroy], or this is the finalizer of
            [mem_alloc] running after it). [cuMemFree] does not wait for stream-ordered work, so it
