@@ -23,6 +23,7 @@ jobs:
           - "4.14"
           - "5.0"
           - "5.3"
+          - "5.5"
     runs-on: ${{ matrix.os }}
     steps:
     - name: Set git to use LF
