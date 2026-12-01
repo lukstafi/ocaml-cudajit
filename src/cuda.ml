@@ -1276,10 +1276,15 @@ type stream = {
   destroyed : atomic_bool;
       (* Set exactly once, by whichever of [Stream.destroy] or the GC finalizer gets there first. It
          is set BEFORE the stream is drained: it means "destruction has started". *)
+  async_frees : int Atomic.t;
+      (* The gate [Stream.mem_free] passes to enqueue [cuMemFreeAsync] on this handle: the number of
+         such calls in flight, or [-1] once [Stream.destroy] has closed it. [destroy] closes it
+         (from [0]) before it drains and destroys the handle, so no async free can reach a dead
+         handle: a free that finds the gate closed is deferred instead. *)
   deferred_frees : memptr list option Atomic.t;
-      (* Stream-ordered allocations whose [Stream.mem_free] arrived after destruction started.
-         [Some] until [Stream.destroy] has drained the stream, which then frees them and closes the
-         list by setting it to [None]; after that, frees go straight to [cuMemFree]. *)
+      (* Stream-ordered allocations whose [Stream.mem_free] found the gate closed. [Some] until
+         [Stream.destroy] has drained the stream, which then frees them and closes the list by
+         setting it to [None]; after that, frees go straight to [cuMemFree]. *)
 }
 
 let sexp_of_stream
@@ -1290,6 +1295,7 @@ let sexp_of_stream
       keep_ctx_alive = _;
       capture_baseline = _;
       destroyed;
+      async_frees = _;
       deferred_frees = _;
     } =
   Sexplib0.Sexp.List
@@ -1353,6 +1359,7 @@ let no_stream =
     keep_ctx_alive = None;
     capture_baseline = None;
     destroyed = Atomic.make false;
+    async_frees = Atomic.make 0;
     deferred_frees = Atomic.make (Some []);
   }
 
@@ -2259,8 +2266,19 @@ module Stream = struct
 
   let mem_free stream (Deviceptr { ptr; freed }) =
     if Atomic.compare_and_set freed false true then
-      if not (Atomic.get stream.destroyed) then
-        check "cu_mem_free_async" @@ Cuda.cu_mem_free_async ptr stream.stream
+      (* Enter the gate (see [async_frees]) or find it closed. Checking [destroyed] instead would
+         race: a free could see the stream live, then call [cuMemFreeAsync] after [destroy] on
+         another domain has destroyed the handle. *)
+      let rec enter () =
+        let n = Atomic.get stream.async_frees in
+        if n < 0 then false
+        else if Atomic.compare_and_set stream.async_frees n (n + 1) then true
+        else enter ()
+      in
+      if enter () then
+        Fun.protect
+          ~finally:(fun () -> Atomic.decr stream.async_frees)
+          (fun () -> check "cu_mem_free_async" @@ Cuda.cu_mem_free_async ptr stream.stream)
       else
         (* The allocation outlives its stream (an eager [destroy], or this is the finalizer of
            [mem_alloc] running after it). [cuMemFree] does not wait for stream-ordered work, so it
@@ -2421,6 +2439,15 @@ module Stream = struct
       (* Decrement first: when the finalizer swallows a dead-handle error raised below, the stream
          is gone regardless and must not stay counted as live. *)
       Atomic.decr total_live_streams;
+      (* Close the async-free gate, waiting out frees already inside it: each is one
+         [cuMemFreeAsync] call that waits on nothing, so the wait is short and cannot deadlock (a
+         finalizer running here, inside [destroy], finds the gate closed and defers). *)
+      let rec close_gate () =
+        (* No [Domain.cpu_relax]: OCaml 4.14 has no [Domain]. The recursive call is a safepoint, so
+           a systhread inside the gate still gets to run. *)
+        if not (Atomic.compare_and_set stream.async_frees 0 (-1)) then close_gate ()
+      in
+      close_gate ();
       (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
          until all queued GPU work completes. Synchronize first, then release. *)
       (try check "cu_stream_synchronize" @@ Cuda.cu_stream_synchronize stream.stream
@@ -2449,6 +2476,7 @@ module Stream = struct
         keep_ctx_alive = keep_alive_current_context ();
         capture_baseline = None;
         destroyed = Atomic.make false;
+        async_frees = Atomic.make 0;
         deferred_frees = Atomic.make (Some []);
       }
     in
