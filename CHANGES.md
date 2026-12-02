@@ -1,5 +1,8 @@
 ## [0.9.0] 2026-12-01
 
+opam's `cudajit.0.9.0` is built from the tag `0.9.0.1` (2026-12-02), which adds
+the first two fixes below, found by testing the opam release on native Windows.
+
 ### Added
 
 - `?flags:Module.occupancy_flag list` on
@@ -73,6 +76,20 @@
   documentation links point to NVIDIA's current `/cuda_driver_api/` pages.
 
 ### Fixed
+
+- Contexts from `Context.create` and `Context.get_primary` are now released by
+  `Gc.finalise_last` finalizers. With `Gc.finalise`, on OCaml before 5.5, a
+  stream or other dependent resource could retain a wrapper whose finalizer had
+  already run, so the context was released while still in use
+  (`CUDA_ERROR_CONTEXT_IS_DESTROYED`, or `CUDA_ERROR_INVALID_HANDLE` on Windows).
+  Found on native Windows, reproduced on Linux with OCaml 5.3.
+
+- Windows: the build links through a junction named after the toolkit path,
+  `%LOCALAPPDATA%\cuda_path_link_<sanitized CUDA_PATH>`, instead of the single
+  `%LOCALAPPDATA%\cuda_path_link`. That one was created only once, so a junction
+  left by an older CUDA silently won: cudajit built against CUDA 12.8 while
+  `CUDA_PATH` named 13.2. Builds with different `CUDA_PATH` values now never
+  share or repoint a junction.
 
 - `test_no_device/saxpy_ptx`: also scrubs `Compiler Build ID: UNKNOWN`, which
   CUDA 13.2 NVRTC prints instead of a numeric build ID.

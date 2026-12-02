@@ -1372,7 +1372,15 @@ let no_stream =
    this registry maps raw context addresses back to the registered values. Entries are weak so the
    registry itself does not keep contexts alive, and context finalizers never touch the registry
    (cleared weak pointers are pruned on registration), so they cannot corrupt it by interleaving
-   with an in-progress update. *)
+   with an in-progress update.
+
+   Context finalizers use [Gc.finalise_last], not [Gc.finalise]: a [Gc.finalise] value is
+   resurrected for its finalizer, and since OCaml (at least up to 5.3) does not clear weak pointers
+   to resurrected values, a lookup here could hand out a wrapper whose finalizer has already
+   released the context. With [finalise_last], the weak pointers are cleared before the finalizer
+   runs. It also orders the release after the finalizers of dependent resources that reference the
+   context: while such a resource is resurrected for its own finalizer, the context stays
+   reachable. *)
 let live_contexts : (nativeint * cu_context Weak.t) list Atomic.t = Atomic.make []
 
 let register_context (ctx : cu_context) =
@@ -1459,7 +1467,13 @@ module Context = struct
     check "cu_ctx_create" @@ Cuda.cu_ctx_create ctx flags device;
     let ctx = !@ctx in
     register_context ctx;
-    Stdlib.Gc.finalise (fun ctx -> ignore_dead_handle @@ fun () -> destroy ctx) ctx;
+    (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. *)
+    let addr = raw_address_of_ptr @@ to_voidp ctx in
+    Stdlib.Gc.finalise_last
+      (fun () ->
+        ignore_dead_handle @@ fun () ->
+        destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr)
+      ctx;
     ctx
 
   let get_flags () : flags =
@@ -1523,8 +1537,9 @@ module Context = struct
     check "cu_device_primary_ctx_retain" @@ Cuda.cu_device_primary_ctx_retain ctx device;
     let ctx = !@ctx in
     register_context ctx;
-    Stdlib.Gc.finalise
-      (fun _ -> ignore_dead_handle @@ fun () -> Device.primary_ctx_release device)
+    (* [finalise_last]: see [register_context]. *)
+    Stdlib.Gc.finalise_last
+      (fun () -> ignore_dead_handle @@ fun () -> Device.primary_ctx_release device)
       ctx;
     ctx
 
