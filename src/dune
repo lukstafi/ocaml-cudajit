@@ -3,12 +3,17 @@
   (= %{os_type} Win32))
  (target cuda-original-path.bat)
  ;   This addresses: https://github.com/ocaml/ocaml/issues/13917
+ ; The build links through a junction named after the toolkit path, so builds
+ ; with different CUDA_PATH values use different junctions and different
+ ; cuda-path.txt contents, and never repoint one another's junction. The plain
+ ; cuda_path_link, Nvrtc's runtime fallback when CUDA_PATH is unset, is only
+ ; created when missing, and is what an unset CUDA_PATH builds against.
  (action
   (progn
    (with-stdout-to
     cuda-original-path.bat
     (echo
-     "echo | set /p=\"%LOCALAPPDATA:\\=/%/cuda_path_link\" > .\\cuda-path.txt\r\nif not exist %LOCALAPPDATA%\\cuda_path_link (mklink /J %LOCALAPPDATA%\\cuda_path_link \"%{env:CUDA_PATH=}\")")))))
+     "set K=%{env:CUDA_PATH=}\r\nif \"%K%\"==\"\" goto legacy\r\nset K=%K::=%\r\nset K=%K:\\=_%\r\nset K=%K:/=_%\r\nset K=%K: =_%\r\nset K=%K:(=_%\r\nset K=%K:)=_%\r\nset L=%LOCALAPPDATA%\\cuda_path_link_%K%\r\nif not exist \"%L%\" mklink /J \"%L%\" \"%{env:CUDA_PATH=}\" > NUL 2>&1\r\nif not exist \"%L%\" exit /b 1\r\necho | set /p=\"%LOCALAPPDATA:\\=/%/cuda_path_link_%K%\" > .\\cuda-path.txt\r\nif not exist %LOCALAPPDATA%\\cuda_path_link mklink /J %LOCALAPPDATA%\\cuda_path_link \"%{env:CUDA_PATH=}\" > NUL 2>&1\r\nexit /b 0\r\n:legacy\r\necho | set /p=\"%LOCALAPPDATA:\\=/%/cuda_path_link\" > .\\cuda-path.txt\r\nexit /b 0")))))
 
 (rule
  (enabled_if
