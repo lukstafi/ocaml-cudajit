@@ -10,6 +10,10 @@ Double free safety: PASS
 Memory allocation 1048576 bytes: PASS
 Memory free 1048576 bytes: PASS
 Double free safety: PASS
+Deviceptr.mem_free refusal and retry: PASS
+Stream.mem_free refusal and retry: PASS
+Stream.mem_free fallback refusal and retry: PASS
+Finalizer retries a refused free and contains hook exceptions: PASS
 
 === Host-Device Transfer Tests ===
 Host to device transfer: PASS

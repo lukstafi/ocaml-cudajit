@@ -1711,8 +1711,20 @@ module Deviceptr = struct
     let addr = string_of_memptr ptr in
     if Atomic.get freed then addr ^ "/FREED" else addr
 
+  let is_freed (Deviceptr { freed; _ }) = Atomic.get freed
+
+  let check_free freed message status =
+    (* A hook can raise even on success, so publish the driver's decision before calling it. *)
+    if not (is_success status) then Atomic.set freed false;
+    check message status
+
   let mem_free (Deviceptr { ptr; freed }) =
-    if Atomic.compare_and_set freed false true then check "cu_mem_free" @@ Cuda.cu_mem_free ptr
+    if Atomic.compare_and_set freed false true then
+      check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr
+
+  (* A retry from the finalizer can encounter the same refusal again. Both the status and the user's
+     hook can raise, and neither exception has a caller to handle it. *)
+  let finalize_free free ptr = try free ptr with _ -> ()
 
   let mem_alloc ~size_in_bytes =
     let open Ctypes in
@@ -1724,7 +1736,7 @@ module Deviceptr = struct
        destroyed while the allocation is alive. *)
     Gc.finalise
       (fun result ->
-        ignore_dead_handle (fun () -> mem_free result);
+        finalize_free mem_free result;
         ignore (Sys.opaque_identity keep_ctx_alive))
       result;
     result
@@ -2296,7 +2308,7 @@ module Stream = struct
         match Cuda.cu_mem_free_async ptr stream.stream with
         | status ->
             Atomic.decr stream.async_frees;
-            check "cu_mem_free_async" status
+            Deviceptr.check_free freed "cu_mem_free_async" status
         | exception e ->
             Atomic.decr stream.async_frees;
             raise e)
@@ -2308,7 +2320,7 @@ module Stream = struct
            inside [destroy] itself. *)
         let rec defer () =
           match Atomic.get stream.deferred_frees with
-          | None -> check "cu_mem_free" @@ Cuda.cu_mem_free ptr
+          | None -> Deviceptr.check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr
           | Some ptrs as old ->
               if not (Atomic.compare_and_set stream.deferred_frees old (Some (ptr :: ptrs))) then
                 defer ()
@@ -2324,7 +2336,7 @@ module Stream = struct
          (live_stream ~func:"Stream.mem_alloc" stream);
     let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
     (* The closure retains [stream], which retains the owning context. *)
-    Gc.finalise (fun result -> ignore_dead_handle @@ fun () -> mem_free stream result) result;
+    Gc.finalise (Deviceptr.finalize_free (mem_free stream)) result;
     result
 
   let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed }) ~(src : unit Ctypes.ptr)
