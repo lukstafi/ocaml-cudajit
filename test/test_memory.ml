@@ -57,6 +57,8 @@ let test_refused_free () =
         let refusal = refuse message free ptr in
         if !calls <> [ (false, false) ] then fail "refusal must clear the flag before the hook";
         write ();
+        (* The fallback cuMemFree need not wait for writes to a stream-ordered allocation. *)
+        Context.synchronize ();
         (* The very same exception can also escape after a successful free. *)
         cuda_call_hook :=
           Some
