@@ -1,3 +1,12 @@
+## [Unreleased]
+
+### Fixed
+
+- `Deviceptr.mem_free` and `Stream.mem_free` allow a retry when the driver
+  returns an error. The new `Deviceptr.is_freed` distinguishes a refusal
+  from a hook raising after success under exclusive access. This excludes
+  frees deferred to `Stream.destroy`.
+
 ## [0.9.0] 2026-12-01
 
 opam's `cudajit.0.9.0` is built from the tag `0.9.0.1` (2026-12-02), which adds

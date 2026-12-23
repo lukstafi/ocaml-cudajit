@@ -21,6 +21,82 @@ let test_basic_memory_operations () =
       with Cuda_error _ -> Printf.printf "Memory operation %d bytes: FAIL\n" size)
     sizes
 
+let test_refused_free () =
+  (* Global capture forbids cuMemFree and work on the legacy default stream. Ending the invalidated
+     capture makes the same calls legal again. *)
+  let capture = Stream.create () in
+  let refuse message free ptr =
+    Graph.begin_capture capture;
+    let refusal =
+      match free ptr with
+      | () -> failwith (message ^ " succeeded during capture")
+      | exception (Cuda_error { message = call; _ } as exn) when call = message -> exn
+    in
+    (match Graph.end_capture capture with
+    | graph -> Graph.destroy graph
+    | exception Cuda_error { status; _ }
+      when sexp_of_result status = Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED" ->
+        ());
+    (* The finalizer may retry as soon as [ptr] becomes unreachable. *)
+    ignore (Sys.opaque_identity ptr);
+    refusal
+  in
+  let with_hook hook f =
+    let previous = !cuda_call_hook in
+    cuda_call_hook := Some hook;
+    Fun.protect ~finally:(fun () -> cuda_call_hook := previous) f
+  in
+  let test name message free ptr =
+    let fail reason = failwith (name ^ ": " ^ reason) in
+    let write () = Deviceptr.memset_d8 ptr Unsigned.UChar.zero ~length:1 in
+    let calls = ref [] in
+    let hook ~message:call ~status =
+      if call = message then calls := (is_success status, Deviceptr.is_freed ptr) :: !calls
+    in
+    with_hook hook (fun () ->
+        let refusal = refuse message free ptr in
+        if !calls <> [ (false, false) ] then fail "refusal must clear the flag before the hook";
+        write ();
+        (* The fallback cuMemFree need not wait for writes to a stream-ordered allocation. *)
+        Context.synchronize ();
+        (* The very same exception can also escape after a successful free. *)
+        cuda_call_hook :=
+          Some
+            (fun ~message:call ~status ->
+              hook ~message:call ~status;
+              if call = message then raise refusal);
+        (match free ptr with
+        | () -> fail "retry skipped the driver or swallowed the hook exception"
+        | exception exn when exn == refusal -> ());
+        if !calls <> [ (true, true); (false, false) ] || not (Deviceptr.is_freed ptr) then
+          fail "successful retry must keep the flag set";
+        free ptr;
+        match write () with
+        | () -> fail "use after successful retry"
+        | exception Use_after_free _ -> ());
+    Printf.printf "%s refusal and retry: PASS\n" name
+  in
+  test "Deviceptr.mem_free" "cu_mem_free" Deviceptr.mem_free (Deviceptr.mem_alloc ~size_in_bytes:1);
+  let ptr = Stream.mem_alloc Stream.no_stream ~size_in_bytes:1 in
+  Context.synchronize ();
+  test "Stream.mem_free" "cu_mem_free_async" (Stream.mem_free Stream.no_stream) ptr;
+  let stream = Stream.create () in
+  let ptr = Stream.mem_alloc stream ~size_in_bytes:1 in
+  Stream.destroy stream;
+  test "Stream.mem_free fallback" "cu_mem_free" (Stream.mem_free stream) ptr;
+  let retries = ref 0 in
+  let hook ~message ~status =
+    if message = "cu_mem_free" && is_success status then (
+      incr retries;
+      failwith "hook raised during finalizer retry")
+  in
+  with_hook hook (fun () ->
+      ignore (refuse "cu_mem_free" Deviceptr.mem_free (Deviceptr.mem_alloc ~size_in_bytes:1));
+      Gc.full_major ());
+  if !retries <> 1 then failwith "expected one successful finalizer retry";
+  print_endline "Finalizer retries a refused free and contains hook exceptions: PASS";
+  Stream.destroy capture
+
 let test_host_device_transfers () =
   Printf.printf "\n=== Host-Device Transfer Tests ===\n";
 
@@ -409,6 +485,7 @@ let run_tests () =
     Context.set_current ctx;
 
     test_basic_memory_operations ();
+    test_refused_free ();
     test_host_device_transfers ();
     test_partial_transfers ();
     test_device_to_device_transfers ();
