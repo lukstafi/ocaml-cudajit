@@ -2,6 +2,9 @@
 
 ### Fixed
 
+- Keep the allocation wrapper alive through a free's driver call and hook,
+  preserving the finalizer's chance to retry after a refusal.
+
 - `Deviceptr.mem_free` and `Stream.mem_free` allow a retry when the driver
   returns an error. The new `Deviceptr.is_freed` distinguishes a refusal
   from a hook raising after success under exclusive access.

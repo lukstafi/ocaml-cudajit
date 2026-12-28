@@ -1720,14 +1720,18 @@ module Deviceptr = struct
 
   let is_freed (Deviceptr { freed; _ }) = Atomic.get freed
 
-  let check_free freed message status =
+  let check_free (Deviceptr { freed; _ } as allocation) message status =
     (* A hook can raise even on success, so publish the driver's decision before calling it. *)
     if not (is_success status) then Atomic.set freed false;
-    check message status
+    (* On the caller's last use, the finalizer must wait until the driver call and its hook have
+       finished. *)
+    Fun.protect
+      ~finally:(fun () -> ignore (Sys.opaque_identity allocation))
+      (fun () -> check message status)
 
-  let mem_free (Deviceptr { ptr; freed }) =
+  let mem_free (Deviceptr { ptr; freed } as allocation) =
     if Atomic.compare_and_set freed false true then
-      check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr
+      check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
 
   (* A retry from the finalizer can encounter the same refusal again. Both the status and the user's
      hook can raise, and neither exception has a caller to handle it. *)
@@ -2315,7 +2319,7 @@ module Stream = struct
         match Cuda.cu_mem_free_async ptr stream.stream with
         | status ->
             Atomic.decr stream.async_frees;
-            Deviceptr.check_free freed "cu_mem_free_async" status
+            Deviceptr.check_free allocation "cu_mem_free_async" status
         | exception e ->
             Atomic.decr stream.async_frees;
             raise e)
@@ -2327,7 +2331,7 @@ module Stream = struct
            inside [destroy] itself. *)
         let rec defer () =
           match Atomic.get stream.deferred_frees with
-          | None -> Deviceptr.check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr
+          | None -> Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
           | Some ptrs as old ->
               if not (Atomic.compare_and_set stream.deferred_frees old (Some (allocation :: ptrs)))
               then defer ()
@@ -2506,9 +2510,9 @@ module Stream = struct
       | None -> ()
       | Some ptrs ->
           List.iter
-            (fun (Deviceptr { ptr; freed } as allocation) ->
-              attempt (fun () -> Deviceptr.check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr);
-              ignore (Sys.opaque_identity allocation))
+            (fun (Deviceptr { ptr; _ } as allocation) ->
+              attempt (fun () ->
+                  Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr))
             ptrs);
       release_stream ~attempt stream;
       attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream);
