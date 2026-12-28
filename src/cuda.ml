@@ -2391,6 +2391,8 @@ module Stream = struct
 
   let launch_kernel kernel ~grid_dim_x ?(grid_dim_y = 1) ?(grid_dim_z = 1) ~block_dim_x
       ?(block_dim_y = 1) ?(block_dim_z = 1) ~shared_mem_bytes stream kernel_params =
+    Kernel_launch_sizes.check ~grid_dim_x ~grid_dim_y ~grid_dim_z ~block_dim_x ~block_dim_y
+      ~block_dim_z ~shared_mem_bytes;
     let orig_params = kernel_params in
     let i2u = Unsigned.UInt.of_int in
     let open Ctypes in

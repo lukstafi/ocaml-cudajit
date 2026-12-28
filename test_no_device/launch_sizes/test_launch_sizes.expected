@@ -1,0 +1,7 @@
+grid_dim_x: PASS
+grid_dim_y: PASS
+grid_dim_z: PASS
+block_dim_x: PASS
+block_dim_y: PASS
+block_dim_z: PASS
+shared_mem_bytes: PASS

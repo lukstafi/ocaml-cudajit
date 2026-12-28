@@ -44,5 +44,6 @@
 (library
  (public_name cudajit.cuda)
  (name cuda)
- (modules cuda)
+ (modules cuda kernel_launch_sizes)
+ (private_modules kernel_launch_sizes)
  (libraries cuda_ffi nvrtc sexplib0))

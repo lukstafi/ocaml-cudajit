@@ -918,7 +918,13 @@ module Stream : sig
     t ->
     kernel_param list ->
     unit
-  (** See
+  (** Raises [Invalid_argument] naming the argument and its value if a grid dimension, block
+      dimension, or [shared_mem_bytes] is outside the unsigned 32-bit range (0 through 4294967295).
+      The check runs before converting the sizes, allocating kernel parameters or calling the
+      driver. Zero passes this check. Device-specific launch limits remain the responsibility of the
+      caller and the driver.
+
+      See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EXEC.html#group__cuda__exec_1gab8f3dc3031b40da29d5f9a7139e52e15}
        cuLaunchKernel}. *)
 

@@ -151,6 +151,48 @@ let test_async_device_to_device_transfers () =
   Stream.mem_free stream dptr2;
   Stream.synchronize stream
 
+let test_oversized_launches kernel stream params =
+  if Sys.int_size >= 33 then (
+    let oversized = Int64.to_int 0x1_0000_0001L in
+    let previous = !cuda_call_hook in
+    let driver_called = ref false in
+    cuda_call_hook :=
+      Some (fun ~message ~status:_ -> if message = "cu_launch_kernel" then driver_called := true);
+    let failures =
+      Fun.protect
+        ~finally:(fun () -> cuda_call_hook := previous)
+        (fun () ->
+          [
+            "grid_dim_x";
+            "grid_dim_y";
+            "grid_dim_z";
+            "block_dim_x";
+            "block_dim_y";
+            "block_dim_z";
+            "shared_mem_bytes";
+          ]
+          |> List.filter (fun name ->
+              driver_called := false;
+              let size arg default = if arg = name then oversized else default in
+              let refused =
+                match
+                  Stream.launch_kernel kernel ~grid_dim_x:(size "grid_dim_x" 1)
+                    ~grid_dim_y:(size "grid_dim_y" 1) ~grid_dim_z:(size "grid_dim_z" 1)
+                    ~block_dim_x:(size "block_dim_x" 1) ~block_dim_y:(size "block_dim_y" 1)
+                    ~block_dim_z:(size "block_dim_z" 1)
+                    ~shared_mem_bytes:(size "shared_mem_bytes" 0) stream params
+                with
+                | () -> false
+                | exception Invalid_argument message ->
+                    message
+                    = Printf.sprintf "Stream.launch_kernel: %s=%d is outside 0..4294967295" name
+                        oversized
+              in
+              !driver_called || not refused))
+    in
+    if failures <> [] then
+      failwith ("Expected refusal before cu_launch_kernel for " ^ String.concat ", " failures))
+
 let test_kernel_launches () =
   Printf.printf "\n=== Kernel Launch Tests ===\n";
 
@@ -182,6 +224,10 @@ let test_kernel_launches () =
     Stream.memset_d32 dptr_b (Unsigned.UInt32.of_int 0x40000000) ~length:size stream;
 
     (* 2.0f *)
+    let params : Stream.kernel_param list =
+      [ Tensor dptr_a; Tensor dptr_b; Tensor dptr_c; Int size ]
+    in
+    test_oversized_launches kernel stream params;
 
     (* Launch kernel with different grid configurations *)
     let grid_sizes = [ 1; 4; 16; 32 ] in
@@ -192,8 +238,7 @@ let test_kernel_launches () =
           Printf.printf "Launching kernel with grid_size=%d, block_size=%d\n" grid_size block_size;
 
           Stream.launch_kernel kernel ~grid_dim_x:grid_size ~block_dim_x:block_size
-            ~shared_mem_bytes:0 stream
-            [ Tensor dptr_a; Tensor dptr_b; Tensor dptr_c; Int size ];
+            ~shared_mem_bytes:0 stream params;
 
           Stream.synchronize stream;
           Printf.printf "Kernel launch completed\n"))
