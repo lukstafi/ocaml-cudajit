@@ -1,0 +1,7 @@
+; Compile the private validator without linking to the CUDA driver.
+
+(copy_files ../../src/kernel_launch_sizes.ml)
+
+(test
+ (name test_launch_sizes)
+ (modules test_launch_sizes kernel_launch_sizes))

@@ -2,6 +2,9 @@
 
 ### Fixed
 
+- `Stream.launch_kernel` raises `Invalid_argument` for grid and block dimensions
+  or shared memory sizes outside the unsigned 32-bit range, before they can wrap.
+
 - Stream, context, module, event and graph finalizers suppress all exceptions,
   including those from `cuda_call_hook`. A raising hook no longer skips module
   unload or the matching context pop. Explicit cleanup still reports errors.
