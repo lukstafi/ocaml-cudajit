@@ -145,6 +145,25 @@ let check_freed ~func args =
 (* Finalizers must never raise: a driver or hook exception would surface at an unrelated allocation,
    where there is no caller to handle it. *)
 let finalize cleanup value = try cleanup value with _ -> ()
+
+(* Finishes a constructor after its driver call: runs the call's hook, then [own], which wraps the
+   handle and registers its finalizer. Until [own] returns nobody else can release what the driver
+   created, so any exception before that releases it here, and still reaches the caller when
+   [release] fails or its hook raises too. After a refusal there is nothing to release.
+
+   [own] also keeps the context value it captures alive through [release]: the hook can drop the
+   caller's last reference to it. Constructors look that value up before the driver call, because
+   the hook can change the current context. *)
+let own_created message status ~release own =
+  try
+    check message status;
+    own ()
+  with exn ->
+    let bt = Printexc.get_raw_backtrace () in
+    if is_success status then finalize release ();
+    ignore (Sys.opaque_identity own : unit -> _);
+    Printexc.raise_with_backtrace exn bt
+
 let init ?(flags = 0) () = check "cu_init" @@ Cuda.cu_init flags
 
 let driver_get_version () =
@@ -1456,15 +1475,18 @@ module Context = struct
     let ctx = allocate_n cu_context ~count:1 in
     let open Unsigned.UInt in
     let flags = List.fold_left (fun flags flag -> Infix.(flags lor uint_of_flag flag)) zero flags in
-    check "cu_ctx_create" @@ Cuda.cu_ctx_create ctx flags device;
-    let ctx = !@ctx in
-    register_context ctx;
-    (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. *)
-    let addr = raw_address_of_ptr @@ to_voidp ctx in
-    Stdlib.Gc.finalise_last
-      (finalize (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
-      ctx;
-    ctx
+    let status = Cuda.cu_ctx_create ctx flags device in
+    own_created "cu_ctx_create" status
+      ~release:(fun () -> destroy !@ctx)
+      (fun () ->
+        let ctx = !@ctx in
+        register_context ctx;
+        (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. *)
+        let addr = raw_address_of_ptr @@ to_voidp ctx in
+        Stdlib.Gc.finalise_last
+          (finalize (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
+          ctx;
+        ctx)
 
   let get_flags () : flags =
     let open Ctypes in
@@ -1524,12 +1546,14 @@ module Context = struct
   let get_primary device =
     let open Ctypes in
     let ctx = allocate_n cu_context ~count:1 in
-    check "cu_device_primary_ctx_retain" @@ Cuda.cu_device_primary_ctx_retain ctx device;
-    let ctx = !@ctx in
-    register_context ctx;
-    (* [finalise_last]: see [register_context]. *)
-    Stdlib.Gc.finalise_last (finalize (fun () -> Device.primary_ctx_release device)) ctx;
-    ctx
+    let status = Cuda.cu_device_primary_ctx_retain ctx device in
+    let release () = Device.primary_ctx_release device in
+    own_created "cu_device_primary_ctx_retain" status ~release (fun () ->
+        let ctx = !@ctx in
+        register_context ctx;
+        (* [finalise_last]: see [register_context]. *)
+        Stdlib.Gc.finalise_last (finalize release) ctx;
+        ctx)
 
   let synchronize () =
     check "cu_ctx_synchronize" @@ Cuda.cu_ctx_synchronize ();
@@ -1717,17 +1741,21 @@ module Deviceptr = struct
   let mem_alloc ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
-    check "cu_mem_alloc" @@ Cuda.cu_mem_alloc deviceptr @@ Unsigned.Size_t.of_int size_in_bytes;
-    let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
     let keep_ctx_alive = keep_alive_current_context () in
-    (* The closure is a GC root until [result] is finalized, so the owning context cannot be
-       destroyed while the allocation is alive. *)
-    Gc.finalise
-      (fun result ->
-        finalize mem_free result;
-        ignore (Sys.opaque_identity keep_ctx_alive))
-      result;
-    result
+    let status = Cuda.cu_mem_alloc deviceptr @@ Unsigned.Size_t.of_int size_in_bytes in
+    let own () =
+      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
+      (* The closure is a GC root until [result] is finalized, so the owning context cannot be
+         destroyed while the allocation is alive. *)
+      Gc.finalise
+        (fun result ->
+          finalize mem_free result;
+          ignore (Sys.opaque_identity keep_ctx_alive))
+        result;
+      result
+    in
+    (* The wrapper's finalizer retries a free that the driver refuses. *)
+    own_created "cu_mem_alloc" status ~release:(fun () -> mem_free (own ())) own
 
   let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed }) ~(src : unit Ctypes.ptr)
       ~size_in_bytes =
@@ -2103,6 +2131,8 @@ module Module = struct
         finalize (fun m -> check "cu_module_unload" @@ Cuda.cu_module_unload m) cu_mod;
         ignore (Context.pop_current () : cu_context))
     in
+    (* Whether to retry is the driver's decision: the hook can raise the same exception. *)
+    let version_refused = ref false in
     let load () =
       (* The driver can overwrite in/out slots such as log capacities. Each attempt needs the
          original values. *)
@@ -2113,8 +2143,19 @@ module Module = struct
       in
       (* The Bigarrays in [options] own the storage behind the log buffer addresses. *)
       ignore (Sys.opaque_identity options);
-      check "cu_module_load_data_ex" status;
-      !@cu_mod
+      version_refused := status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION;
+      own_created "cu_module_load_data_ex" status
+        ~release:(fun () -> unload !@cu_mod)
+        (fun () ->
+          let result = !@cu_mod in
+          (* The closure is a GC root until [result] is finalized, so the owning context cannot be
+             destroyed while the module is alive. *)
+          Gc.finalise
+            (fun result ->
+              finalize unload result;
+              ignore (Sys.opaque_identity keep_ctx_alive))
+            result;
+          result)
     in
     (* The driver's JIT rejects PTX assembled by an nvrtc newer than the driver
        (CUDA_ERROR_UNSUPPORTED_PTX_VERSION): e.g. nvrtc 13.3 emits [.version 9.3], which a CUDA 13.0
@@ -2134,53 +2175,48 @@ module Module = struct
       in
       scan 0
     in
-    let result =
-      try load ()
-      with Cuda_error { status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION; _ } as exn -> (
-        match version_field_offset () with
-        | None -> raise exn
-        | Some off ->
-            let digit i = Char.code !@(ptx.Nvrtc.ptx +@ i) - Char.code '0' in
-            let set i d = ptx.Nvrtc.ptx +@ i <-@ Char.chr (d + Char.code '0') in
-            (* Single-digit [M.m] fields hold for every PTX ISA 7.x-9.x; anything else is left
-               untouched. *)
-            let major = digit off and minor = digit (off + 2) in
-            if major < 7 || major > 9 || minor < 0 || minor > 9 then raise exn
-            else
-              let restore () =
-                set off major;
-                set (off + 2) minor
-              in
-              let candidates =
-                List.concat_map
-                  (fun mj ->
-                    let hi = if mj = major then minor - 1 else 8 in
-                    List.init (max 0 (hi + 1)) (fun i -> (mj, hi - i)))
-                  (List.init (major - 6) (fun i -> major - i))
-              in
-              let rec attempt = function
-                | [] ->
-                    restore ();
-                    raise exn
-                | (mj, mn) :: rest -> (
-                    set off mj;
-                    set (off + 2) mn;
-                    try load () with
-                    | Cuda_error { status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION; _ } -> attempt rest
-                    | e ->
-                        restore ();
-                        raise e)
-              in
-              attempt candidates)
-    in
-    (* The closure is a GC root until [result] is finalized, so the owning context cannot be
-       destroyed while the module is alive. *)
-    Gc.finalise
-      (fun result ->
-        finalize unload result;
-        ignore (Sys.opaque_identity keep_ctx_alive))
-      result;
-    result
+    try load ()
+    with
+    | Cuda_error { status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION; _ } as exn
+    when !version_refused
+    -> (
+      match version_field_offset () with
+      | None -> raise exn
+      | Some off ->
+          let digit i = Char.code !@(ptx.Nvrtc.ptx +@ i) - Char.code '0' in
+          let set i d = ptx.Nvrtc.ptx +@ i <-@ Char.chr (d + Char.code '0') in
+          (* Single-digit [M.m] fields hold for every PTX ISA 7.x-9.x; anything else is left
+             untouched. *)
+          let major = digit off and minor = digit (off + 2) in
+          if major < 7 || major > 9 || minor < 0 || minor > 9 then raise exn
+          else
+            let restore () =
+              set off major;
+              set (off + 2) minor
+            in
+            let candidates =
+              List.concat_map
+                (fun mj ->
+                  let hi = if mj = major then minor - 1 else 8 in
+                  List.init (max 0 (hi + 1)) (fun i -> (mj, hi - i)))
+                (List.init (major - 6) (fun i -> major - i))
+            in
+            let rec attempt = function
+              | [] ->
+                  restore ();
+                  raise exn
+              | (mj, mn) :: rest -> (
+                  set off mj;
+                  set (off + 2) mn;
+                  try load () with
+                  | Cuda_error { status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION; _ }
+                    when !version_refused ->
+                      attempt rest
+                  | e ->
+                      restore ();
+                      raise e)
+            in
+            attempt candidates)
 
   let get_function module_ ~name =
     let open Ctypes in
@@ -2324,14 +2360,20 @@ module Stream = struct
   let mem_alloc stream ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
-    check "cu_mem_alloc_async"
-    @@ Cuda.cu_mem_alloc_async deviceptr
-         (Unsigned.Size_t.of_int size_in_bytes)
-         (live_stream ~func:"Stream.mem_alloc" stream);
-    let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
-    (* The closure retains [stream], which retains the owning context. *)
-    Gc.finalise (finalize (mem_free stream)) result;
-    result
+    let status =
+      Cuda.cu_mem_alloc_async deviceptr
+        (Unsigned.Size_t.of_int size_in_bytes)
+        (live_stream ~func:"Stream.mem_alloc" stream)
+    in
+    let own () =
+      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
+      (* The closure retains [stream], which retains the owning context. *)
+      Gc.finalise (finalize (mem_free stream)) result;
+      result
+    in
+    (* The hook can destroy [stream]. [mem_free] then frees without the dead handle. The wrapper's
+       finalizer retries a free that the driver refuses. *)
+    own_created "cu_mem_alloc_async" status ~release:(fun () -> mem_free stream (own ())) own
 
   let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed }) ~(src : unit Ctypes.ptr)
       ~size_in_bytes stream =
@@ -2513,29 +2555,24 @@ module Stream = struct
         lower_priority
     in
     let stream =
-      try
-        check "cu_stream_create_with_priority" status;
-        let owner =
-          {
-            args_lifetimes = [];
-            owned_events = [];
-            stream = !@stream;
-            keep_ctx_alive;
-            capture_baseline = None;
-            destroyed = Atomic.make false;
-            async_frees = Atomic.make 0;
-            deferred_frees = Atomic.make (Some []);
-          }
-        in
-        Stdlib.Gc.finalise (finalize destroy) owner;
-        owner
-      with exn ->
-        let bt = Printexc.get_raw_backtrace () in
-        (* The handle has never been exposed, so there is no queued work to drain. *)
-        if is_success status then
-          finalize (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy !@stream) ();
-        ignore (Sys.opaque_identity keep_ctx_alive);
-        Printexc.raise_with_backtrace exn bt
+      (* The handle has never been exposed, so [release] has no queued work to drain. *)
+      own_created "cu_stream_create_with_priority" status
+        ~release:(fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy !@stream)
+        (fun () ->
+          let owner =
+            {
+              args_lifetimes = [];
+              owned_events = [];
+              stream = !@stream;
+              keep_ctx_alive;
+              capture_baseline = None;
+              destroyed = Atomic.make false;
+              async_frees = Atomic.make 0;
+              deferred_frees = Atomic.make (Some []);
+            }
+          in
+          Stdlib.Gc.finalise (finalize destroy) owner;
+          owner)
     in
     Atomic.incr total_live_streams;
     stream
@@ -2698,26 +2735,30 @@ module Event = struct
 
   let destroy event = destroy_event event
 
-  let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false) () =
+  (* [own] makes somebody responsible for destroying the event. The event is destroyed here if [own]
+     raises. *)
+  let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false) own =
     let open Ctypes in
     let event = allocate_n cu_event ~count:1 in
-    check "cu_event_create"
-    @@ Cuda.cu_event_create event
-         (uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess);
-    let event = !@event in
-    event
+    let status =
+      Cuda.cu_event_create event
+        (uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess)
+    in
+    own_created "cu_event_create" status
+      ~release:(fun () -> destroy !@event)
+      (fun () -> own !@event)
 
   let create ?blocking_sync ?enable_timing ?interprocess () =
-    let event = create_event ?blocking_sync ?enable_timing ?interprocess () in
     let keep_ctx_alive = keep_alive_current_context () in
-    (* The closure is a GC root until [event] is finalized, so the owning context cannot be
-       destroyed while the event is alive. *)
-    Gc.finalise
-      (fun event ->
-        finalize destroy event;
-        ignore (Sys.opaque_identity keep_ctx_alive))
-      event;
-    event
+    create_event ?blocking_sync ?enable_timing ?interprocess (fun event ->
+        (* The closure is a GC root until [event] is finalized, so the owning context cannot be
+           destroyed while the event is alive. *)
+        Gc.finalise
+          (fun event ->
+            finalize destroy event;
+            ignore (Sys.opaque_identity keep_ctx_alive))
+          event;
+        event)
 
   let elapsed_time ~start ~end_ =
     let open Ctypes in
@@ -2754,13 +2795,12 @@ module Delimited_event = struct
   let query event = if event.is_released then true else Event.query event.event
 
   let record ?blocking_sync ?interprocess ?external_ stream =
-    (* Check before creating the event: it has no finalizer, so a failed record would leak it. *)
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
-    let event = Event.create_event ?blocking_sync ~enable_timing:false ?interprocess () in
-    Event.record ?external_ event stream;
-    let result = { event; is_released = false } in
-    stream.owned_events <- result :: stream.owned_events;
-    result
+    Event.create_event ?blocking_sync ~enable_timing:false ?interprocess (fun event ->
+        Event.record ?external_ event stream;
+        let result = { event; is_released = false } in
+        stream.owned_events <- result :: stream.owned_events;
+        result)
 
   let synchronize event =
     if not event.is_released then (
@@ -2839,26 +2879,23 @@ module Graph = struct
     let open Ctypes in
     let baseline = match stream.capture_baseline with Some b -> b | None -> [] in
     stream.capture_baseline <- None;
-    let graph = allocate_n cu_graph ~count:1 in
-    check "cu_stream_end_capture"
-    @@ Cuda.cu_stream_end_capture (live_stream ~func:"Graph.end_capture" stream) graph;
-    let result =
-      Graph
-        {
-          graph = !@graph;
-          destroyed = Atomic.make false;
-          captured_lifetimes = lifetimes_since baseline stream.args_lifetimes;
-        }
-    in
+    (* Read before the hook runs: it can synchronize the stream, which drops these records. *)
+    let captured_lifetimes = lifetimes_since baseline stream.args_lifetimes in
     let keep_ctx_alive = keep_alive_current_context () in
-    (* The closure is a GC root until [result] is finalized, so the owning context cannot be
-       destroyed while the graph is alive. *)
-    Gc.finalise
-      (fun graph ->
-        finalize destroy graph;
-        ignore (Sys.opaque_identity keep_ctx_alive))
-      result;
-    result
+    let graph = allocate_n cu_graph ~count:1 in
+    let status = Cuda.cu_stream_end_capture (live_stream ~func:"Graph.end_capture" stream) graph in
+    own_created "cu_stream_end_capture" status
+      ~release:(fun () -> check "cu_graph_destroy" @@ Cuda.cu_graph_destroy !@graph)
+      (fun () ->
+        let result = Graph { graph = !@graph; destroyed = Atomic.make false; captured_lifetimes } in
+        (* The closure is a GC root until [result] is finalized, so the owning context cannot be
+           destroyed while the graph is alive. *)
+        Gc.finalise
+          (fun graph ->
+            finalize destroy graph;
+            ignore (Sys.opaque_identity keep_ctx_alive))
+          result;
+        result)
 
   let exec_destroy (Exec { exec; destroyed; captured_lifetimes = _ }) =
     if Atomic.compare_and_set destroyed false true then
@@ -2868,16 +2905,18 @@ module Graph = struct
     check_freed ~func:"Graph.instantiate" [ ("graph", destroyed) ];
     let open Ctypes in
     let exec = allocate_n cu_graph_exec ~count:1 in
-    check "cu_graph_instantiate_with_flags"
-    @@ Cuda.cu_graph_instantiate_with_flags exec graph Unsigned.ULLong.zero;
-    let result = Exec { exec = !@exec; destroyed = Atomic.make false; captured_lifetimes } in
     let keep_ctx_alive = keep_alive_current_context () in
-    Gc.finalise
-      (fun exec ->
-        finalize exec_destroy exec;
-        ignore (Sys.opaque_identity keep_ctx_alive))
-      result;
-    result
+    let status = Cuda.cu_graph_instantiate_with_flags exec graph Unsigned.ULLong.zero in
+    own_created "cu_graph_instantiate_with_flags" status
+      ~release:(fun () -> check "cu_graph_exec_destroy" @@ Cuda.cu_graph_exec_destroy !@exec)
+      (fun () ->
+        let result = Exec { exec = !@exec; destroyed = Atomic.make false; captured_lifetimes } in
+        Gc.finalise
+          (fun exec ->
+            finalize exec_destroy exec;
+            ignore (Sys.opaque_identity keep_ctx_alive))
+          result;
+        result)
 
   let launch (Exec { exec; destroyed; captured_lifetimes = _ } as exec_value) stream =
     check_freed ~func:"Graph.launch" [ ("exec", destroyed) ];

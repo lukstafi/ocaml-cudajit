@@ -1,0 +1,6 @@
+(test
+ (name test_constructor_rollback)
+ (libraries cudajit.cuda cudajit.nvrtc ctypes str)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))

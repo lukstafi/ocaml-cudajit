@@ -1,0 +1,335 @@
+(* What each constructor releases when [cuda_call_hook] raises after the driver created something,
+   by the driver calls that the hook sees. [Stream.create] has its own test. *)
+open Cuda
+
+exception Create_hook
+exception Release_hook
+
+let with_hook hook f =
+  let previous = !cuda_call_hook in
+  cuda_call_hook := Some hook;
+  Fun.protect ~finally:(fun () -> cuda_call_hook := previous) f
+
+(* Finalizers of what an earlier case dropped must not add calls to the next one. *)
+let start_calls () =
+  Gc.full_major ();
+  ref []
+
+(* A failure also goes to stderr at once: a leaked or doubly released resource can crash the process
+   later, which would lose the golden's diff. *)
+let verdict ?(detail = "") label passed =
+  Printf.printf "%s: %s\n" label (if passed then "PASS" else "FAIL");
+  if not passed then Printf.eprintf "FAIL: %s%s\n%!" label detail
+
+let expect label ~expected calls passed =
+  let calls = List.rev !calls in
+  verdict label
+    (passed && calls = expected)
+    ~detail:(Printf.sprintf ": saw [%s]" (String.concat "; " calls))
+
+(* The hook raises on the successful [call], after running [on_create]. Every later driver call's
+   hook collects garbage and raises too, so a rollback that lets its own failure through, or a
+   dependency go, is caught. The collection at the end finds a second release by a finalizer. *)
+let rolls_back ?(on_create = ignore) label ~call ~expected f =
+  let calls = start_calls () in
+  let created = ref false in
+  let raising = ref false in
+  let hook ~message ~status =
+    if !created then calls := message :: !calls;
+    if !raising then (
+      Gc.full_major ();
+      raise Release_hook);
+    if (not !created) && message = call && is_success status then (
+      created := true;
+      on_create ();
+      raising := true;
+      raise Create_hook)
+  in
+  let saw_original =
+    with_hook hook (fun () ->
+        let saw_original =
+          match f () with
+          | _ -> false
+          | exception Create_hook -> true
+          | exception exn ->
+              Printf.eprintf "%s: raised %s\n" label (Printexc.to_string exn);
+              false
+        in
+        Gc.full_major ();
+        saw_original)
+  in
+  expect label ~expected calls saw_original
+
+(* The refused driver call is the last one: nothing is released, then or by a finalizer. *)
+let refusal_releases_nothing label ~call f =
+  let calls = start_calls () in
+  let refused = ref false in
+  let hook ~message ~status =
+    if message = call && not (is_success status) then refused := true
+    else if !refused then calls := message :: !calls
+  in
+  let saw_refusal =
+    with_hook hook (fun () ->
+        let saw_refusal =
+          match f () with
+          | _ -> false
+          | exception Cuda_error { message; status } -> message = call && not (is_success status)
+        in
+        Gc.full_major ();
+        saw_refusal)
+  in
+  expect
+    (label ^ " refused by the driver releases nothing")
+    ~expected:[] calls (saw_refusal && !refused)
+
+let kernel_name = "set_one"
+let kernel_source = {|extern "C" __global__ void set_one(float *x) { *x = 1.0f; }|}
+
+let compile () =
+  Nvrtc.compile_to_ptx ~cu_src:kernel_source ~name:kernel_name ~options:[] ~with_debug:false
+
+let[@inline never] capture_kernel ptx stream buffer =
+  let func = Module.get_function (Module.load_data_ex ptx []) ~name:kernel_name in
+  Graph.begin_capture stream;
+  Stream.launch_kernel func ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
+    [ Stream.Tensor buffer ]
+
+let[@inline never] empty_graph stream =
+  Graph.begin_capture stream;
+  Graph.end_capture stream
+
+let test_refusals ptx =
+  (* A fresh process has no current context. *)
+  refusal_releases_nothing "Context.create" ~call:"cu_ctx_create" (fun () ->
+      Context.create [ Context.SCHED_MASK ] (Device.get ~ordinal:0));
+  refusal_releases_nothing "Module.load_data_ex" ~call:"cu_module_load_data_ex" (fun () ->
+      Module.load_data_ex ptx []);
+  refusal_releases_nothing "Event.create" ~call:"cu_event_create" Event.create;
+  refusal_releases_nothing "Deviceptr.mem_alloc" ~call:"cu_mem_alloc" (fun () ->
+      Deviceptr.mem_alloc ~size_in_bytes:64)
+
+let test_stream_refusals stream =
+  refusal_releases_nothing "Stream.mem_alloc" ~call:"cu_mem_alloc_async" (fun () ->
+      Stream.mem_alloc stream ~size_in_bytes:(1 lsl 50));
+  refusal_releases_nothing "Graph.end_capture" ~call:"cu_stream_end_capture" (fun () ->
+      Graph.end_capture stream);
+  (* The driver allows one executable at a time of a graph that allocates memory. *)
+  Graph.begin_capture stream;
+  Stream.mem_free stream (Stream.mem_alloc stream ~size_in_bytes:64);
+  let graph = Graph.end_capture stream in
+  let exec = Graph.instantiate graph in
+  refusal_releases_nothing "Graph.instantiate" ~call:"cu_graph_instantiate_with_flags" (fun () ->
+      Graph.instantiate graph);
+  Graph.exec_destroy exec;
+  Graph.destroy graph
+
+let test_contexts ctx device =
+  let current () = Sexplib0.Sexp.to_string (Context.sexp_of_t (Context.get_current ())) in
+  let before = current () in
+  rolls_back "Context.create" ~call:"cu_ctx_create" ~expected:[ "cu_ctx_destroy" ] (fun () ->
+      Context.create [ Context.SCHED_AUTO ] device);
+  verdict "Context.create leaves the previous context current" (current () = before);
+  Context.set_current ctx;
+  rolls_back "Context.get_primary" ~call:"cu_device_primary_ctx_retain"
+    ~expected:[ "cu_device_primary_ctx_release" ] (fun () -> Context.get_primary device)
+
+let test_module ptx =
+  rolls_back "Module.load_data_ex" ~call:"cu_module_load_data_ex"
+    ~expected:[ "cu_ctx_push_current"; "cu_module_unload"; "cu_ctx_pop_current" ] (fun () ->
+      Module.load_data_ex ptx [])
+
+(* The loader retries with an older PTX version when the driver refuses the version. The hook raises
+   that same error after the retry succeeded. *)
+let test_module_retry () =
+  let ptx = compile () in
+  let version = Str.search_forward (Str.regexp "\\.version [0-9]") (Nvrtc.string_from_ptx ptx) 0 in
+  let set_version i c = Ctypes.(ptx.Nvrtc.ptx +@ (version + String.length ".version " + i) <-@ c) in
+  set_version 0 '9';
+  set_version 2 '9';
+  let header = Nvrtc.string_from_ptx ptx in
+  let load = "cu_module_load_data_ex" in
+  let calls = start_calls () in
+  let refusal = ref None in
+  let hook ~message ~status =
+    if message = load && not (is_success status) then refusal := Some status
+    else if !refusal <> None then (
+      calls := message :: !calls;
+      if message = load then
+        Option.iter (fun status -> raise (Cuda_error { status; message = "hook" })) !refusal)
+  in
+  let saw_original =
+    with_hook hook (fun () ->
+        match Module.load_data_ex ptx [] with
+        | _ -> false
+        | exception Cuda_error { message; _ } -> message = "hook")
+  in
+  expect "Module.load_data_ex does not take the hook's exception for a refused PTX version"
+    ~expected:[ load; "cu_ctx_push_current"; "cu_module_unload"; "cu_ctx_pop_current" ]
+    calls
+    (saw_original && Nvrtc.string_from_ptx ptx = header)
+
+let test_events stream =
+  let event_create = "cu_event_create" and expected = [ "cu_event_destroy" ] in
+  rolls_back "Event.create" ~call:event_create ~expected Event.create;
+  rolls_back "Delimited_event.record, creation" ~call:event_create ~expected (fun () ->
+      Delimited_event.record stream);
+  rolls_back "Delimited_event.record, recording" ~call:"cu_event_record_with_flags" ~expected
+    (fun () -> Delimited_event.record stream);
+  let calls = start_calls () in
+  let doomed = Stream.create () in
+  let hook ~message ~status:_ =
+    calls := message :: !calls;
+    if message = event_create then Stream.destroy doomed
+  in
+  let saw_dead_stream =
+    with_hook hook (fun () ->
+        match Delimited_event.record doomed with _ -> false | exception Use_after_free _ -> true)
+  in
+  expect "Delimited_event.record on a stream that the creation hook destroyed"
+    ~expected:[ event_create; "cu_stream_synchronize"; "cu_stream_destroy"; "cu_event_destroy" ]
+    calls saw_dead_stream
+
+let test_graphs stream =
+  Graph.begin_capture stream;
+  rolls_back "Graph.end_capture" ~call:"cu_stream_end_capture" ~expected:[ "cu_graph_destroy" ]
+    (fun () -> Graph.end_capture stream);
+  (* The driver refuses to synchronize a capturing stream, or to start a second capture on it. *)
+  let graph =
+    match
+      Stream.synchronize stream;
+      empty_graph stream
+    with
+    | graph -> Some graph
+    | exception Cuda_error _ -> None
+  in
+  verdict "Graph.end_capture leaves the stream ready for work and another capture" (graph <> None);
+  let graph = Option.get graph in
+  rolls_back "Graph.instantiate" ~call:"cu_graph_instantiate_with_flags"
+    ~expected:[ "cu_graph_exec_destroy" ] (fun () -> Graph.instantiate graph);
+  Graph.destroy graph
+
+let test_allocations stream =
+  let size_in_bytes = 64 in
+  rolls_back "Deviceptr.mem_alloc" ~call:"cu_mem_alloc" ~expected:[ "cu_mem_free" ] (fun () ->
+      Deviceptr.mem_alloc ~size_in_bytes);
+  rolls_back "Stream.mem_alloc" ~call:"cu_mem_alloc_async" ~expected:[ "cu_mem_free_async" ]
+    (fun () -> Stream.mem_alloc stream ~size_in_bytes);
+  let doomed = Stream.create () in
+  rolls_back "Stream.mem_alloc on a stream that the hook destroyed" ~call:"cu_mem_alloc_async"
+    ~on_create:(fun () -> Stream.destroy doomed)
+    ~expected:[ "cu_stream_synchronize"; "cu_stream_destroy"; "cu_mem_free" ]
+    (fun () -> Stream.mem_alloc doomed ~size_in_bytes)
+
+(* While any stream is capturing, the driver refuses [cuMemFree]. *)
+let test_refused_rollback capture =
+  let retries label ?(before_capture = ignore) ~call ~expected f =
+    let calls = start_calls () in
+    let raised = ref false in
+    let hook ~message ~status =
+      if !raised then calls := (message ^ if is_success status then "" else " refused") :: !calls
+      else if message = call then (
+        before_capture ();
+        Graph.begin_capture capture;
+        raised := true;
+        raise Create_hook)
+    in
+    let saw_original =
+      with_hook hook (fun () -> match f () with _ -> false | exception Create_hook -> true)
+    in
+    (* The refused free can invalidate the capture. *)
+    (match Graph.end_capture capture with
+    | graph -> Graph.destroy graph
+    | exception Cuda_error _ -> ());
+    with_hook hook Gc.full_major;
+    expect label ~expected calls saw_original
+  in
+  let size_in_bytes = 64 in
+  let expected = [ "cu_mem_free refused"; "cu_mem_free" ] in
+  retries "Deviceptr.mem_alloc retries a refused rollback" ~call:"cu_mem_alloc" ~expected (fun () ->
+      Deviceptr.mem_alloc ~size_in_bytes);
+  let doomed = Stream.create () in
+  retries "Stream.mem_alloc retries a refused rollback" ~call:"cu_mem_alloc_async" ~expected
+    ~before_capture:(fun () -> Stream.destroy doomed)
+    (fun () -> Stream.mem_alloc doomed ~size_in_bytes)
+
+(* The hook drops the caller's last reference to the context, then raises. Unloading a module takes
+   several driver calls, and the hook of each collects garbage. *)
+let test_context_outlives_rollback ptx device =
+  let ctx = ref (Some (Context.create [ Context.SCHED_AUTO ] device)) in
+  rolls_back "The context outlives a rollback"
+    ~on_create:(fun () -> ctx := None)
+    ~call:"cu_module_load_data_ex"
+    ~expected:[ "cu_ctx_push_current"; "cu_module_unload"; "cu_ctx_pop_current"; "cu_ctx_destroy" ]
+    (fun () -> Module.load_data_ex ptx [])
+
+(* The hook does not raise, but pops the context that the new resource belongs to. *)
+let test_context_retention device =
+  let retains label ~call prepare create =
+    let calls = start_calls () in
+    let hook ~message ~status:_ =
+      calls := message :: !calls;
+      if message = call then ignore (Context.pop_current () : Context.t)
+    in
+    let[@inline never] build () =
+      let ctx = Context.create [ Context.SCHED_AUTO ] device in
+      let input = prepare () in
+      let resource = with_hook hook (fun () -> create input) in
+      ignore (Sys.opaque_identity ctx);
+      resource
+    in
+    let resource = build () in
+    with_hook hook Gc.full_major;
+    let kept = not (List.mem "cu_ctx_destroy" !calls) in
+    ignore (Sys.opaque_identity resource);
+    verdict (label ^ " retains the context it was created in") kept
+  in
+  retains "Deviceptr.mem_alloc" ~call:"cu_mem_alloc" ignore (fun () ->
+      Deviceptr.mem_alloc ~size_in_bytes:64);
+  retains "Event.create" ~call:"cu_event_create" ignore (fun () -> Event.create ());
+  (* The stream would retain the context by itself. *)
+  let[@inline never] graph () = empty_graph (Stream.create ()) in
+  let[@inline never] capturing () =
+    let stream = Stream.create () in
+    Graph.begin_capture stream;
+    stream
+  in
+  retains "Graph.end_capture" ~call:"cu_stream_end_capture" capturing Graph.end_capture;
+  retains "Graph.instantiate" ~call:"cu_graph_instantiate_with_flags" graph Graph.instantiate
+
+let test_captured_resources ptx stream =
+  let buffer = Deviceptr.mem_alloc ~size_in_bytes:4 in
+  capture_kernel ptx stream buffer;
+  let calls = start_calls () in
+  let hook ~message ~status:_ =
+    calls := message :: !calls;
+    if message = "cu_stream_end_capture" then Stream.synchronize stream
+  in
+  let graph =
+    with_hook hook (fun () ->
+        let graph = Graph.end_capture stream in
+        Gc.full_major ();
+        graph)
+  in
+  verdict "Graph.end_capture keeps the captured module when the hook synchronizes the stream"
+    (not (List.mem "cu_module_unload" !calls));
+  Graph.destroy graph
+
+let () =
+  init ();
+  let ptx = compile () in
+  test_refusals ptx;
+  let device = Device.get ~ordinal:0 in
+  let ctx = Context.create [ Context.SCHED_AUTO ] device in
+  let stream = Stream.create () in
+  test_stream_refusals stream;
+  test_contexts ctx device;
+  test_module ptx;
+  test_module_retry ();
+  test_events stream;
+  test_graphs stream;
+  test_allocations stream;
+  test_refused_rollback stream;
+  test_captured_resources ptx stream;
+  test_context_outlives_rollback ptx device;
+  test_context_retention device;
+  ignore (Sys.opaque_identity (stream, ctx))

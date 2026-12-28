@@ -2,6 +2,16 @@
 
 ### Fixed
 
+- If `cuda_call_hook` raises after a constructor's driver call succeeds, the new
+  resource is released before the exception reaches the caller. It used to leak
+  in `Context.create`, `Context.get_primary`, `Module.load_data_ex`,
+  `Deviceptr.mem_alloc`, `Stream.mem_alloc`, `Event.create`,
+  `Delimited_event.record`, `Graph.end_capture` and `Graph.instantiate`.
+  `Delimited_event.record` also destroys its event when recording fails.
+  A hook that changes the current context or synchronizes the captured stream no
+  longer makes these constructors retain the wrong context or drop the captured
+  resources.
+
 - Failed `Stream.create` calls leave the live stream count unchanged. If the hook
   raises after creation succeeds, the stream is immediately submitted for
   destruction and the original exception is preserved.
