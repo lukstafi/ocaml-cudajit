@@ -2,8 +2,11 @@ open Cuda
 
 let with_hook hook f =
   let previous = !cuda_call_hook in
-  cuda_call_hook := Some hook;
-  Fun.protect ~finally:(fun () -> cuda_call_hook := previous) f
+  Fun.protect
+    ~finally:(fun () -> cuda_call_hook := previous)
+    (fun () ->
+      cuda_call_hook := Some hook;
+      f ())
 
 let end_capture capture =
   match Graph.end_capture capture with
@@ -12,39 +15,69 @@ let end_capture capture =
     when sexp_of_result status = Sexplib0.Sexp.Atom "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED" ->
       ()
 
-let test_last_use capture ~name ~message ~refusal alloc free =
-  let saved = ref None in
-  let free_on_last_use () =
+let with_free_hook ?(on_first_refusal = fun () -> ()) message calls f =
+  let hook ~message:call ~status =
+    if call = message then (
+      let first = !calls = [] in
+      calls := sexp_of_result status :: !calls;
+      if is_success status then failwith (message ^ " hook raised on a successful free");
+      if first then on_first_refusal ())
+  in
+  with_hook hook f
+
+let expect_calls name message calls expected =
+  let observed = List.rev !calls in
+  let expected = List.map (fun status -> Sexplib0.Sexp.Atom status) expected in
+  if observed <> expected then
+    failwith
+      (Printf.sprintf "%s: %s reported %s, expected %s" name message
+         (Sexplib0.Sexp.to_string_hum (Sexplib0.Sexp.List observed))
+         (Sexplib0.Sexp.to_string_hum (Sexplib0.Sexp.List expected)))
+
+let collect name =
+  match Gc.full_major () with
+  | () -> ()
+  | exception exn -> failwith (name ^ ": finalizer raised " ^ Printexc.to_string exn)
+
+let test_retry capture ~name ~message ~refusal alloc free =
+  let finalized = ref false in
+  let[@inline never] free_on_last_use () =
     let ptr = alloc () in
-    (* The observer keeps the wrapper available for cleanup even when it finalizes too soon. *)
-    Gc.finalise (fun ptr -> saved := Some ptr) ptr;
+    (* The observer can detect early finalization without retaining the wrapper for cleanup. *)
+    Gc.finalise (fun _ -> finalized := true) ptr;
     Graph.begin_capture capture;
     free ptr
   in
-  let saw_refusal = ref false in
-  let finalized_in_hook = ref false in
-  let collect_in_hook ~message:call ~status =
-    if call = message && (not !saw_refusal) && not (is_success status) then (
-      saw_refusal := true;
-      Gc.full_major ();
-      finalized_in_hook := Option.is_some !saved)
+  let calls = ref [] in
+  let collect_in_hook () =
+    Gc.full_major ();
+    if !finalized then failwith (name ^ ": finalized during the refusal hook")
   in
-  with_hook collect_in_hook (fun () ->
-      match free_on_last_use () with
-      | () -> failwith (name ^ " succeeded during capture")
+  with_free_hook ~on_first_refusal:collect_in_hook message calls (fun () ->
+      (match free_on_last_use () with
+      | () -> failwith (name ^ ": expected an explicit free refusal during capture")
       | exception Cuda_error { message = call; status }
         when call = message && sexp_of_result status = Sexplib0.Sexp.Atom refusal ->
           ());
-  end_capture capture;
-  Gc.full_major ();
-  (match !saved with
-  | Some ptr -> free ptr
-  | None -> failwith (name ^ " wrapper did not finalize after the refusal"));
+      end_capture capture;
+      collect name;
+      expect_calls name message calls [ refusal; "CUDA_SUCCESS" ]);
   Context.synchronize ();
-  if not !saw_refusal then failwith (name ^ " hook did not observe the expected refusal");
-  if !finalized_in_hook then Printf.printf "%s finalized during the refusal hook: FAIL\n" name
-  else Printf.printf "%s keeps the wrapper alive through refusal: PASS\n" name;
-  not !finalized_in_hook
+  Printf.printf "%s: PASS\n" name
+
+let[@inline never] drop_during_capture capture alloc =
+  let ptr = alloc () in
+  Graph.begin_capture capture;
+  ignore (Sys.opaque_identity ptr : Deviceptr.t)
+
+let test_refusal capture ~name ~message ~refusal alloc =
+  let calls = ref [] in
+  with_free_hook message calls (fun () ->
+      drop_during_capture capture alloc;
+      collect name;
+      expect_calls name message calls [ refusal ]);
+  end_capture capture;
+  Printf.printf "%s: PASS\n" name
 
 let () =
   init ();
@@ -52,30 +85,29 @@ let () =
   Context.set_current (Context.get_primary device);
   let capture = Stream.create () in
   let sync_refusal = "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED" in
-  let synchronous =
-    test_last_use capture ~name:"Deviceptr.mem_free" ~message:"cu_mem_free" ~refusal:sync_refusal
-      (fun () -> Deviceptr.mem_alloc ~size_in_bytes:1)
-      Deviceptr.mem_free
+  let async_refusal = "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT" in
+  let alloc_deviceptr () = Deviceptr.mem_alloc ~size_in_bytes:1 in
+  let alloc_default () =
+    let ptr = Stream.mem_alloc Stream.no_stream ~size_in_bytes:1 in
+    Context.synchronize ();
+    ptr
   in
-  let asynchronous =
-    let stream = Stream.no_stream in
-    let alloc () =
-      let ptr = Stream.mem_alloc stream ~size_in_bytes:1 in
-      Context.synchronize ();
-      ptr
-    in
-    test_last_use capture ~name:"Stream.mem_free on the default stream" ~message:"cu_mem_free_async"
-      ~refusal:"CUDA_ERROR_STREAM_CAPTURE_IMPLICIT" alloc (Stream.mem_free stream)
+  let stream = Stream.create () in
+  let alloc_destroyed_stream () =
+    let ptr = Stream.mem_alloc stream ~size_in_bytes:1 in
+    Stream.destroy stream;
+    ptr
   in
-  let fallback =
-    let stream = Stream.create () in
-    let alloc () =
-      let ptr = Stream.mem_alloc stream ~size_in_bytes:1 in
-      Stream.destroy stream;
-      ptr
-    in
-    test_last_use capture ~name:"Stream.mem_free after stream destruction" ~message:"cu_mem_free"
-      ~refusal:sync_refusal alloc (Stream.mem_free stream)
-  in
-  Stream.destroy capture;
-  if not (synchronous && asynchronous && fallback) then exit 1
+  test_retry capture ~name:"Deviceptr.mem_free finalizer retry" ~message:"cu_mem_free"
+    ~refusal:sync_refusal alloc_deviceptr Deviceptr.mem_free;
+  test_retry capture ~name:"Stream.mem_free on the default stream finalizer retry"
+    ~message:"cu_mem_free_async" ~refusal:async_refusal alloc_default
+    (Stream.mem_free Stream.no_stream);
+  test_retry capture ~name:"Stream.mem_free after stream destruction finalizer retry"
+    ~message:"cu_mem_free" ~refusal:sync_refusal alloc_destroyed_stream (Stream.mem_free stream);
+  (* The driver retains these allocations until process exit. Run the refusal cases last. *)
+  test_refusal capture ~name:"Deviceptr.mem_free finalizer refusal" ~message:"cu_mem_free"
+    ~refusal:sync_refusal alloc_deviceptr;
+  test_refusal capture ~name:"Stream.mem_free on the default stream finalizer refusal"
+    ~message:"cu_mem_free_async" ~refusal:async_refusal alloc_default;
+  Stream.destroy capture
