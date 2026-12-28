@@ -1,8 +1,9 @@
 (** Bindings to the NVIDIA `cuda` library.
 
     Finalizers suppress all exceptions, including those from {!cuda_call_hook}, because they would
-    otherwise surface at an unrelated allocation. Where an explicit cleanup function is available,
-    call it directly to learn of failures. *)
+    otherwise surface at an unrelated allocation. This includes [Sys.Break], so an interrupt
+    delivered during finalization can be lost. Where an explicit cleanup function is available, call
+    it directly to learn of failures. *)
 
 type result
 (** See

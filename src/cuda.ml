@@ -2173,6 +2173,8 @@ module Module = struct
               in
               attempt candidates)
     in
+    (* The closure is a GC root until [result] is finalized, so the owning context cannot be
+       destroyed while the module is alive. *)
     Gc.finalise
       (fun result ->
         finalize unload result;
