@@ -1,0 +1,8 @@
+cu_mem_free hook: PASS
+cu_stream_synchronize hook: PASS
+cu_stream_synchronize hook raising Cuda_error: PASS
+cu_stream_get_ctx hook: PASS
+cu_ctx_set_current hook: PASS
+cu_event_destroy hook: PASS
+cu_stream_destroy hook: PASS
+deferred refusal and retry: PASS

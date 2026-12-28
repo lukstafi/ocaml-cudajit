@@ -4,8 +4,11 @@
 
 - `Deviceptr.mem_free` and `Stream.mem_free` allow a retry when the driver
   returns an error. The new `Deviceptr.is_freed` distinguishes a refusal
-  from a hook raising after success under exclusive access. This excludes
-  frees deferred to `Stream.destroy`.
+  from a hook raising after success under exclusive access.
+
+- `Stream.destroy` attempts all deferred frees, event releases and stream
+  destruction before re-raising the first exception. A refused deferred
+  free can now be retried by the caller or a pending allocation finalizer.
 
 ## [0.9.0] 2026-12-01
 
