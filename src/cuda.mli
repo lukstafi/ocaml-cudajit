@@ -1,4 +1,9 @@
-(** Bindings to the NVIDIA `cuda` library. *)
+(** Bindings to the NVIDIA `cuda` library.
+
+    Finalizers suppress all exceptions, including those from {!cuda_call_hook}, because they would
+    otherwise surface at an unrelated allocation. This includes [Sys.Break], so an interrupt
+    delivered during finalization can be lost. Where an explicit cleanup function is available, call
+    it directly to learn of failures. *)
 
 type result
 (** See
@@ -1016,7 +1021,7 @@ module Stream : sig
       successfully destroyed event is marked released before its hook runs.
 
       Only the first call does anything, even if it raises. It is safe to race with the stream's
-      finalizer, which suppresses dead-handle errors but can propagate other exceptions. For
+      finalizer, which suppresses all exceptions. Call {!destroy} directly to observe errors. For
       deterministic teardown in an [at_exit] handler, catch driver errors from {!destroy} if the
       driver may already be deinitialized.
 

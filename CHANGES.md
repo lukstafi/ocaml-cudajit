@@ -2,6 +2,10 @@
 
 ### Fixed
 
+- Stream, context, module, event and graph finalizers suppress all exceptions,
+  including those from `cuda_call_hook`. A raising hook no longer skips module
+  unload or the matching context pop. Explicit cleanup still reports errors.
+
 - Keep the allocation wrapper alive through a free's driver call and hook,
   preserving the finalizer's chance to retry after a refusal.
 
