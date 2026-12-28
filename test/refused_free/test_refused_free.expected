@@ -1,3 +1,5 @@
-Deviceptr.mem_free keeps the wrapper alive through refusal: PASS
-Stream.mem_free on the default stream keeps the wrapper alive through refusal: PASS
-Stream.mem_free after stream destruction keeps the wrapper alive through refusal: PASS
+Deviceptr.mem_free finalizer retry: PASS
+Stream.mem_free on the default stream finalizer retry: PASS
+Stream.mem_free after stream destruction finalizer retry: PASS
+Deviceptr.mem_free finalizer refusal: PASS
+Stream.mem_free on the default stream finalizer refusal: PASS
