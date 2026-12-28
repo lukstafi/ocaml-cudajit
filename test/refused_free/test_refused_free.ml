@@ -20,7 +20,7 @@ let with_free_hook ?(on_first_refusal = fun () -> ()) message calls f =
     if call = message then (
       let first = !calls = [] in
       calls := sexp_of_result status :: !calls;
-      if is_success status then failwith "hook raised after successful finalizer retry";
+      if is_success status then failwith (message ^ " hook raised on a successful free");
       if first then on_first_refusal ())
   in
   with_hook hook f
@@ -55,7 +55,7 @@ let test_retry capture ~name ~message ~refusal alloc free =
   in
   with_free_hook ~on_first_refusal:collect_in_hook message calls (fun () ->
       (match free_on_last_use () with
-      | () -> failwith (name ^ ": explicit free succeeded during capture")
+      | () -> failwith (name ^ ": expected an explicit free refusal during capture")
       | exception Cuda_error { message = call; status }
         when call = message && sexp_of_result status = Sexplib0.Sexp.Atom refusal ->
           ());
