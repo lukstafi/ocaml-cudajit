@@ -855,10 +855,11 @@ module Stream : sig
        cuMemFree} once the stream has been drained: immediately if it already has been, otherwise by
       {!destroy} after its synchronization.
 
-      Both the asynchronous call and the immediate synchronous fallback follow the retry and
-      concurrency rules of {!Deviceptr.mem_free}. A successful enqueue leaves {!Deviceptr.is_freed}
-      true. A pointer handed to {!destroy} for deferred freeing also stays marked freed, even if the
-      later driver call fails. *)
+      All three paths follow the retry and concurrency rules of {!Deviceptr.mem_free}. A successful
+      enqueue leaves {!Deviceptr.is_freed} true. A deferred free keeps the flag set until the driver
+      decides. On refusal, {!destroy} clears it before invoking {!cuda_call_hook}, so the caller or
+      the allocation's finalizer can retry with [cuMemFree]. If that finalizer itself deferred the
+      free, no retry remains and the allocation survives until context destruction. *)
 
   val memcpy_H_to_D_unsafe :
     dst:Deviceptr.t -> src:unit Ctypes.ptr -> size_in_bytes:int -> t -> unit
@@ -1006,16 +1007,21 @@ module Stream : sig
   *)
 
   val destroy : t -> unit
-  (** Eagerly destroys the stream: waits for its queued work to complete, releases the kernel
-      arguments and delimited events it retains, then calls
+  (** Eagerly destroys the stream. It synchronizes the stream, processes each deferred {!mem_free},
+      releases the retained kernel arguments and each owned delimited event, then calls
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga244c8833de4596bcd31a06cdf21ee758}
-       cuStreamDestroy}. Idempotent, and safe to race with the GC finalizer: only the first call
-      does anything, and the finalizer covers the non-eager case. Intended e.g. for deterministic
-      teardown in an [at_exit] handler. Unlike the finalizer, errors from the driver are raised
-      (wrap the call if the driver may already be deinitialized). Passing a destroyed stream to any
-      other function in this library raises {!Use_after_free}, except {!mem_free}: an allocation
-      from {!mem_alloc} that outlives its stream is freed with [cuMemFree] once the stream is
-      drained. Destroying {!no_stream} is a no-op. *)
+       cuStreamDestroy}. It attempts every step even after an error, then re-raises the first
+      exception with its backtrace and discards later exceptions. A driver error status from
+      synchronization alone is ignored. Exceptions from {!cuda_call_hook} count even there. Each
+      successfully destroyed event is marked released before its hook runs.
+
+      Only the first call does anything, even if it raises. It is safe to race with the stream's
+      finalizer, which suppresses dead-handle errors but can propagate other exceptions. For
+      deterministic teardown in an [at_exit] handler, catch driver errors from {!destroy} if the
+      driver may already be deinitialized.
+
+      Passing a destroyed stream to any other function in this library raises {!Use_after_free},
+      except {!mem_free}. Destroying {!no_stream} is a no-op. *)
 
   val get_context : t -> Context.t
   (** See

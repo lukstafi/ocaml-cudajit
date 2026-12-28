@@ -130,8 +130,11 @@ let () = Printexc.register_printer cuda_error_printer
 let is_success = function CUDA_SUCCESS -> true | _ -> false
 let cuda_call_hook : (message:string -> status:result -> unit) option ref = ref None
 
+let call_hook message status =
+  match !cuda_call_hook with None -> () | Some callback -> callback ~message ~status
+
 let check message status =
-  (match !cuda_call_hook with None -> () | Some callback -> callback ~message ~status);
+  call_hook message status;
   if status <> CUDA_SUCCESS then raise @@ Cuda_error { status; message }
 
 let check_freed ~func args =
@@ -1281,10 +1284,10 @@ type stream = {
          such calls in flight, or [-1] once [Stream.destroy] has closed it. [destroy] closes it
          (from [0]) before it drains and destroys the handle, so no async free can reach a dead
          handle: a free that finds the gate closed is deferred instead. *)
-  deferred_frees : memptr list option Atomic.t;
-      (* Stream-ordered allocations whose [Stream.mem_free] found the gate closed. [Some] until
-         [Stream.destroy] has drained the stream, which then frees them and closes the list by
-         setting it to [None]; after that, frees go straight to [cuMemFree]. *)
+  deferred_frees : deviceptr list option Atomic.t;
+      (* Keep the wrappers whose [Stream.mem_free] found the gate closed alive until the driver
+         decides: if it refuses, their finalizers can still retry. [Stream.destroy] takes the list
+         after synchronization, setting it to [None] so later frees go straight to [cuMemFree]. *)
 }
 
 let sexp_of_stream
@@ -1335,19 +1338,23 @@ let query_event event =
 
 let release_event event =
   if not event.is_released then (
-    destroy_event event.event;
-    event.is_released <- true)
+    (* A hook may release this event reentrantly during stream destruction. Publish success before
+       the hook can raise and leave the outer cleanup to destroy a dead handle. *)
+    let status = Cuda.cu_event_destroy event.event in
+    if is_success status then event.is_released <- true;
+    check "cu_event_destroy" status)
 
-let release_stream stream =
+let release_stream ?(attempt = fun f -> f ()) stream =
   stream.args_lifetimes <- [];
   let ctx_unset = ref true in
   List.iter
     (fun event ->
       if not event.is_released then (
-        if !ctx_unset then (
-          set_current_context @@ get_stream_context stream;
-          ctx_unset := false);
-        release_event event))
+        if !ctx_unset then
+          attempt (fun () ->
+              set_current_context @@ get_stream_context stream;
+              ctx_unset := false);
+        attempt (fun () -> release_event event)))
     stream.owned_events;
   stream.owned_events <- []
 
@@ -2291,7 +2298,7 @@ module Stream = struct
 
   let sexp_of_t = sexp_of_stream
 
-  let mem_free stream (Deviceptr { ptr; freed }) =
+  let mem_free stream (Deviceptr { ptr; freed } as allocation) =
     if Atomic.compare_and_set freed false true then
       (* Enter the gate (see [async_frees]) or find it closed. Checking [destroyed] instead would
          race: a free could see the stream live, then call [cuMemFreeAsync] after [destroy] on
@@ -2322,8 +2329,8 @@ module Stream = struct
           match Atomic.get stream.deferred_frees with
           | None -> Deviceptr.check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr
           | Some ptrs as old ->
-              if not (Atomic.compare_and_set stream.deferred_frees old (Some (ptr :: ptrs))) then
-                defer ()
+              if not (Atomic.compare_and_set stream.deferred_frees old (Some (allocation :: ptrs)))
+              then defer ()
         in
         defer ()
 
@@ -2481,17 +2488,31 @@ module Stream = struct
         if not (Atomic.compare_and_set stream.async_frees 0 (-1)) then close_gate ()
       in
       close_gate ();
+      (* Destruction is one-shot. No later call can pick up a skipped cleanup step. *)
+      let first_error = ref None in
+      let attempt f =
+        try f ()
+        with exn ->
+          if !first_error = None then first_error := Some (exn, Printexc.get_raw_backtrace ())
+      in
       (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
-         until all queued GPU work completes. Synchronize first, then release. *)
-      (try check "cu_stream_synchronize" @@ Cuda.cu_stream_synchronize stream.stream
-       with Cuda_error _ -> ());
+         until all queued GPU work completes. Ignore only the synchronization status: the hook
+         itself may raise [Cuda_error]. *)
+      attempt (fun () ->
+          call_hook "cu_stream_synchronize" @@ Cuda.cu_stream_synchronize stream.stream);
       (* The stream is drained: free the allocations [Stream.mem_free] deferred to us, and close the
          list so later frees go straight to [cuMemFree]. *)
       (match Atomic.exchange stream.deferred_frees None with
       | None -> ()
-      | Some ptrs -> List.iter (fun ptr -> check "cu_mem_free" @@ Cuda.cu_mem_free ptr) ptrs);
-      release_stream stream;
-      check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream)
+      | Some ptrs ->
+          List.iter
+            (fun (Deviceptr { ptr; freed } as allocation) ->
+              attempt (fun () -> Deviceptr.check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr);
+              ignore (Sys.opaque_identity allocation))
+            ptrs);
+      release_stream ~attempt stream;
+      attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream);
+      match !first_error with None -> () | Some (exn, bt) -> Printexc.raise_with_backtrace exn bt)
 
   let create ?(non_blocking = false) ?(lower_priority = 0) () =
     let open Ctypes in
