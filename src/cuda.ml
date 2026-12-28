@@ -130,8 +130,11 @@ let () = Printexc.register_printer cuda_error_printer
 let is_success = function CUDA_SUCCESS -> true | _ -> false
 let cuda_call_hook : (message:string -> status:result -> unit) option ref = ref None
 
+let call_hook message status =
+  match !cuda_call_hook with None -> () | Some callback -> callback ~message ~status
+
 let check message status =
-  (match !cuda_call_hook with None -> () | Some callback -> callback ~message ~status);
+  call_hook message status;
   if status <> CUDA_SUCCESS then raise @@ Cuda_error { status; message }
 
 let check_freed ~func args =
@@ -2496,8 +2499,7 @@ module Stream = struct
          until all queued GPU work completes. Ignore only the synchronization status: the hook
          itself may raise [Cuda_error]. *)
       attempt (fun () ->
-          let status = Cuda.cu_stream_synchronize stream.stream in
-          Option.iter (fun hook -> hook ~message:"cu_stream_synchronize" ~status) !cuda_call_hook);
+          call_hook "cu_stream_synchronize" @@ Cuda.cu_stream_synchronize stream.stream);
       (* The stream is drained: free the allocations [Stream.mem_free] deferred to us, and close the
          list so later frees go straight to [cuMemFree]. *)
       (match Atomic.exchange stream.deferred_frees None with

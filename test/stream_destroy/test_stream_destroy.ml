@@ -9,6 +9,9 @@ let with_hook hook f =
    here to queue several frees on one thread, without racing the driver. *)
 let allocations stream = List.init 3 (fun _ -> Stream.mem_alloc stream ~size_in_bytes:1)
 
+(* Compare the original raise site without depending on debug information. *)
+let raise_site () = Printexc.get_raw_backtrace_slot (Printexc.get_raw_backtrace ()) 0
+
 let test_hook ?(cuda_error = false) at =
   let stream = Stream.create () in
   let ptrs = allocations stream in
@@ -24,8 +27,10 @@ let test_hook ?(cuda_error = false) at =
     | _ -> ());
     if message = at && !first = None then (
       let exn = if cuda_error then Cuda_error { status; message } else Failure message in
-      first := Some exn;
-      raise exn)
+      try raise exn
+      with exn ->
+        first := Some (exn, raise_site ());
+        raise exn)
     else if message = "cu_stream_destroy" then failwith "later error"
   in
   let fail reason = failwith (at ^ " hook: " ^ reason) in
@@ -33,7 +38,11 @@ let test_hook ?(cuda_error = false) at =
       (match Stream.destroy stream with
       | () -> fail "missing exception"
       | exception exn -> (
-          match !first with Some expected when exn == expected -> () | _ -> fail "wrong exception"));
+          let site = raise_site () in
+          match !first with
+          | Some (expected, original) when exn == expected ->
+              if site <> original then fail "lost original backtrace"
+          | _ -> fail "wrong exception"));
       Stream.destroy stream);
   if !frees <> 3 || not (List.for_all Deviceptr.is_freed ptrs) then fail "incomplete frees";
   if !releases <> 3 || not (List.for_all Delimited_event.is_released events) then
@@ -100,6 +109,7 @@ let test_refusal () =
   print_endline "deferred refusal and retry: PASS"
 
 let () =
+  Printexc.record_backtrace true;
   init ();
   let ctx = Context.create [ Context.SCHED_AUTO ] (Device.get ~ordinal:0) in
   Context.set_current ctx;

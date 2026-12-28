@@ -1016,9 +1016,12 @@ module Stream : sig
       successfully destroyed event is marked released before its hook runs.
 
       Only the first call does anything, even if it raises. It is safe to race with the stream's
-      finalizer, which suppresses dead-handle errors but can propagate other exceptions. Passing a
-      destroyed stream to any other function in this library raises {!Use_after_free}, except
-      {!mem_free}. Destroying {!no_stream} is a no-op. *)
+      finalizer, which suppresses dead-handle errors but can propagate other exceptions. For
+      deterministic teardown in an [at_exit] handler, catch driver errors from {!destroy} if the
+      driver may already be deinitialized.
+
+      Passing a destroyed stream to any other function in this library raises {!Use_after_free},
+      except {!mem_free}. Destroying {!no_stream} is a no-op. *)
 
   val get_context : t -> Context.t
   (** See
