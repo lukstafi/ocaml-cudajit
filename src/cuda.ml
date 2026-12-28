@@ -142,24 +142,9 @@ let check_freed ~func args =
     (fun (arg, freed) -> if Atomic.get freed then raise @@ Use_after_free { func; arg })
     args
 
-(* Finalizers must never raise: an exception escaping a [Gc.finalise] function surfaces at an
-   arbitrary allocation point. Owner retention (see [register_context]) normally guarantees a child
-   handle is destroyed before its owning context, but at process exit, or when the owner was
-   destroyed out of band, the driver reports one of these statuses -- the handle is already gone, so
-   there is nothing left to release. *)
-let ignore_dead_handle thunk =
-  try thunk ()
-  with
-  | Cuda_error
-      {
-        status =
-          ( CUDA_ERROR_DEINITIALIZED | CUDA_ERROR_INVALID_HANDLE | CUDA_ERROR_INVALID_CONTEXT
-          | CUDA_ERROR_CONTEXT_IS_DESTROYED );
-        _;
-      }
-  ->
-    ()
-
+(* Finalizers must never raise: a driver or hook exception would surface at an unrelated allocation,
+   where there is no caller to handle it. *)
+let finalize cleanup value = try cleanup value with _ -> ()
 let init ?(flags = 0) () = check "cu_init" @@ Cuda.cu_init flags
 
 let driver_get_version () =
@@ -1477,9 +1462,7 @@ module Context = struct
     (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. *)
     let addr = raw_address_of_ptr @@ to_voidp ctx in
     Stdlib.Gc.finalise_last
-      (fun () ->
-        ignore_dead_handle @@ fun () ->
-        destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr)
+      (finalize (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
       ctx;
     ctx
 
@@ -1545,9 +1528,7 @@ module Context = struct
     let ctx = !@ctx in
     register_context ctx;
     (* [finalise_last]: see [register_context]. *)
-    Stdlib.Gc.finalise_last
-      (fun () -> ignore_dead_handle @@ fun () -> Device.primary_ctx_release device)
-      ctx;
+    Stdlib.Gc.finalise_last (finalize (fun () -> Device.primary_ctx_release device)) ctx;
     ctx
 
   let synchronize () =
@@ -1733,10 +1714,6 @@ module Deviceptr = struct
     if Atomic.compare_and_set freed false true then
       check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
 
-  (* A retry from the finalizer can encounter the same refusal again. Both the status and the user's
-     hook can raise, and neither exception has a caller to handle it. *)
-  let finalize_free free ptr = try free ptr with _ -> ()
-
   let mem_alloc ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
@@ -1747,7 +1724,7 @@ module Deviceptr = struct
        destroyed while the allocation is alive. *)
     Gc.finalise
       (fun result ->
-        finalize_free mem_free result;
+        finalize mem_free result;
         ignore (Sys.opaque_identity keep_ctx_alive))
       result;
     result
@@ -2119,10 +2096,12 @@ module Module = struct
     let context = Context.get_current () in
     let keep_ctx_alive = keep_alive_current_context () in
     let unload cu_mod =
-      Context.push_current context;
-      check "cu_module_unload" @@ Cuda.cu_module_unload cu_mod;
-      ignore (Context.pop_current () : cu_context);
-      ignore (Sys.opaque_identity keep_ctx_alive)
+      (* A raising hook must neither hide a successful push nor skip its matching pop. *)
+      let status = Cuda.cu_ctx_push_current context in
+      finalize (check "cu_ctx_push_current") status;
+      if is_success status then (
+        finalize (fun m -> check "cu_module_unload" @@ Cuda.cu_module_unload m) cu_mod;
+        ignore (Context.pop_current () : cu_context))
     in
     let load () =
       (* The driver can overwrite in/out slots such as log capacities. Each attempt needs the
@@ -2194,9 +2173,11 @@ module Module = struct
               in
               attempt candidates)
     in
-    (* [unload] captures [keep_ctx_alive] and is a GC root until [result] is finalized, so the
-       owning context cannot be destroyed while the module is alive. *)
-    Gc.finalise (fun result -> ignore_dead_handle @@ fun () -> unload result) result;
+    Gc.finalise
+      (fun result ->
+        finalize unload result;
+        ignore (Sys.opaque_identity keep_ctx_alive))
+      result;
     result
 
   let get_function module_ ~name =
@@ -2347,7 +2328,7 @@ module Stream = struct
          (live_stream ~func:"Stream.mem_alloc" stream);
     let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
     (* The closure retains [stream], which retains the owning context. *)
-    Gc.finalise (Deviceptr.finalize_free (mem_free stream)) result;
+    Gc.finalise (finalize (mem_free stream)) result;
     result
 
   let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed }) ~(src : unit Ctypes.ptr)
@@ -2480,8 +2461,7 @@ module Stream = struct
        live-stream counter. *)
     (* [no_stream] is the shared NULL-stream wrapper: it was never created nor counted here. *)
     if stream != no_stream && Atomic.compare_and_set stream.destroyed false true then (
-      (* Decrement first: when the finalizer swallows a dead-handle error raised below, the stream
-         is gone regardless and must not stay counted as live. *)
+      (* Even if cleanup raises, this stream can no longer be used or counted as live. *)
       Atomic.decr total_live_streams;
       (* Close the async-free gate, waiting out frees already inside it: each is one
          [cuMemFreeAsync] call that waits on nothing, so the wait is short and cannot deadlock (a
@@ -2538,7 +2518,7 @@ module Stream = struct
         deferred_frees = Atomic.make (Some []);
       }
     in
-    Stdlib.Gc.finalise (fun stream -> ignore_dead_handle @@ fun () -> destroy stream) stream;
+    Stdlib.Gc.finalise (finalize destroy) stream;
     stream
 
   let get_context stream =
@@ -2715,7 +2695,7 @@ module Event = struct
        destroyed while the event is alive. *)
     Gc.finalise
       (fun event ->
-        ignore_dead_handle (fun () -> destroy event);
+        finalize destroy event;
         ignore (Sys.opaque_identity keep_ctx_alive))
       event;
     event
@@ -2856,7 +2836,7 @@ module Graph = struct
        destroyed while the graph is alive. *)
     Gc.finalise
       (fun graph ->
-        ignore_dead_handle (fun () -> destroy graph);
+        finalize destroy graph;
         ignore (Sys.opaque_identity keep_ctx_alive))
       result;
     result
@@ -2875,7 +2855,7 @@ module Graph = struct
     let keep_ctx_alive = keep_alive_current_context () in
     Gc.finalise
       (fun exec ->
-        ignore_dead_handle (fun () -> exec_destroy exec);
+        finalize exec_destroy exec;
         ignore (Sys.opaque_identity keep_ctx_alive))
       result;
     result
