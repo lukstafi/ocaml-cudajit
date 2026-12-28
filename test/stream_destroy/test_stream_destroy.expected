@@ -5,4 +5,5 @@ cu_stream_get_ctx hook: PASS
 cu_ctx_set_current hook: PASS
 cu_event_destroy hook: PASS
 cu_stream_destroy hook: PASS
+nested event release: PASS
 deferred refusal and retry: PASS

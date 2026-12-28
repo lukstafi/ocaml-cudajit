@@ -9,6 +9,8 @@
 - `Stream.destroy` attempts all deferred frees, event releases and stream
   destruction before re-raising the first exception. A refused deferred
   free can now be retried by the caller or a pending allocation finalizer.
+  Delimited events report successful release before the hook runs, so
+  reentrant cleanup cannot destroy the same event twice.
 
 ## [0.9.0] 2026-12-01
 

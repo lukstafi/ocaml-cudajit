@@ -1335,10 +1335,13 @@ let query_event event =
 
 let release_event event =
   if not event.is_released then (
-    destroy_event event.event;
-    event.is_released <- true)
+    (* A hook may release this event reentrantly during stream destruction. Publish success before
+       the hook can raise and leave the outer cleanup to destroy a dead handle. *)
+    let status = Cuda.cu_event_destroy event.event in
+    if is_success status then event.is_released <- true;
+    check "cu_event_destroy" status)
 
-let release_stream ?(attempt = fun f -> f ()) ?(release = release_event) stream =
+let release_stream ?(attempt = fun f -> f ()) stream =
   stream.args_lifetimes <- [];
   let ctx_unset = ref true in
   List.iter
@@ -1348,7 +1351,7 @@ let release_stream ?(attempt = fun f -> f ()) ?(release = release_event) stream 
           attempt (fun () ->
               set_current_context @@ get_stream_context stream;
               ctx_unset := false);
-        attempt (fun () -> release event)))
+        attempt (fun () -> release_event event)))
     stream.owned_events;
   stream.owned_events <- []
 
@@ -2505,15 +2508,7 @@ module Stream = struct
               attempt (fun () -> Deviceptr.check_free freed "cu_mem_free" @@ Cuda.cu_mem_free ptr);
               ignore (Sys.opaque_identity allocation))
             ptrs);
-      let release event =
-        (* Context setup can re-enter and release the event. Likewise, publish a successful destroy
-           before a hook can use the dead handle or raise. *)
-        if not event.is_released then (
-          let status = Cuda.cu_event_destroy event.event in
-          if is_success status then event.is_released <- true;
-          check "cu_event_destroy" status)
-      in
-      release_stream ~attempt ~release stream;
+      release_stream ~attempt stream;
       attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream);
       match !first_error with None -> () | Some (exn, bt) -> Printexc.raise_with_backtrace exn bt)
 

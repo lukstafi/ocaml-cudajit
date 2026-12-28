@@ -41,6 +41,27 @@ let test_hook ?(cuda_error = false) at =
   if !destroys <> 1 then fail "expected one stream destroy";
   Printf.printf "%s hook%s: PASS\n" at (if cuda_error then " raising Cuda_error" else "")
 
+let test_nested_release () =
+  let stream = Stream.create () in
+  let event = Delimited_event.record stream in
+  let releases = ref 0 and published = ref false in
+  let exception Nested in
+  let hook ~message ~status =
+    match message with
+    | "cu_stream_get_ctx" -> Delimited_event.synchronize event
+    | "cu_event_destroy" ->
+        incr releases;
+        published := is_success status && Delimited_event.is_released event;
+        raise Nested
+    | _ -> ()
+  in
+  with_hook hook (fun () ->
+      match Stream.destroy stream with
+      | () -> failwith "missing nested hook exception"
+      | exception Nested -> ());
+  if !releases <> 1 || not !published then failwith "unsafe nested event release";
+  print_endline "nested event release: PASS"
+
 let test_refusal () =
   let stream = Stream.create () and capture = Stream.create () in
   let ptrs = allocations stream in
@@ -89,4 +110,5 @@ let () =
   test_hook "cu_ctx_set_current";
   test_hook "cu_event_destroy";
   test_hook "cu_stream_destroy";
+  test_nested_release ();
   test_refusal ()

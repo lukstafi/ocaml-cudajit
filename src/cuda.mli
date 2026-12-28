@@ -1012,7 +1012,8 @@ module Stream : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga244c8833de4596bcd31a06cdf21ee758}
        cuStreamDestroy}. It attempts every step even after an error, then re-raises the first
       exception with its backtrace and discards later exceptions. A driver error status from
-      synchronization alone is ignored. Exceptions from {!cuda_call_hook} count even there.
+      synchronization alone is ignored. Exceptions from {!cuda_call_hook} count even there. Each
+      successfully destroyed event is marked released before its hook runs.
 
       Only the first call does anything, even if it raises. It is safe to race with the stream's
       finalizer, which suppresses dead-handle errors but can propagate other exceptions. Passing a
