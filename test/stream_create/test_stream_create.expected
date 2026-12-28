@@ -1,0 +1,5 @@
+driver refusal reaches the hook without a destroy: PASS
+driver refusal leaves the live count unchanged: PASS
+creation exception survives a raising cleanup hook: PASS
+creation exception leaves the live count unchanged: PASS
+creation exception destroys the stream before returning: PASS
