@@ -1015,7 +1015,10 @@ module Stream : sig
        cuStreamDestroy}. This is meant to be safe
       {{:https://stackoverflow.com/questions/64663943/how-to-destroy-a-stream-that-was-created-on-a-specific-device}
        without needing to set the proper context}. It can also be released eagerly with {!destroy}.
-  *)
+
+      A failed creation does not add to the live stream count. If {!cuda_call_hook} raises after the
+      driver creates the stream, creation attempts to destroy the stream immediately and propagates
+      the original exception, even if cleanup raises. *)
 
   val destroy : t -> unit
   (** Eagerly destroys the stream. It synchronizes the stream, processes each deferred {!mem_free},

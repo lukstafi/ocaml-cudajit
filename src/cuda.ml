@@ -2505,24 +2505,39 @@ module Stream = struct
   let create ?(non_blocking = false) ?(lower_priority = 0) () =
     let open Ctypes in
     let stream = allocate_n cu_stream ~count:1 in
-    Atomic.incr total_live_streams;
-    check "cu_stream_create_with_priority"
-    @@ Cuda.cu_stream_create_with_priority stream
-         (uint_of_cu_stream_flags ~non_blocking)
-         lower_priority;
-    let stream =
-      {
-        args_lifetimes = [];
-        owned_events = [];
-        stream = !@stream;
-        keep_ctx_alive = keep_alive_current_context ();
-        capture_baseline = None;
-        destroyed = Atomic.make false;
-        async_frees = Atomic.make 0;
-        deferred_frees = Atomic.make (Some []);
-      }
+    (* The creation hook can re-enter CUDA and change the current context. *)
+    let keep_ctx_alive = keep_alive_current_context () in
+    let status =
+      Cuda.cu_stream_create_with_priority stream
+        (uint_of_cu_stream_flags ~non_blocking)
+        lower_priority
     in
-    Stdlib.Gc.finalise (finalize destroy) stream;
+    let stream =
+      try
+        check "cu_stream_create_with_priority" status;
+        let owner =
+          {
+            args_lifetimes = [];
+            owned_events = [];
+            stream = !@stream;
+            keep_ctx_alive;
+            capture_baseline = None;
+            destroyed = Atomic.make false;
+            async_frees = Atomic.make 0;
+            deferred_frees = Atomic.make (Some []);
+          }
+        in
+        Stdlib.Gc.finalise (finalize destroy) owner;
+        owner
+      with exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        (* The handle has never been exposed, so there is no queued work to drain. *)
+        if is_success status then
+          finalize (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy !@stream) ();
+        ignore (Sys.opaque_identity keep_ctx_alive);
+        Printexc.raise_with_backtrace exn bt
+    in
+    Atomic.incr total_live_streams;
     stream
 
   let get_context stream =

@@ -1,0 +1,6 @@
+(test
+ (name test_stream_create)
+ (libraries cudajit.cuda)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))

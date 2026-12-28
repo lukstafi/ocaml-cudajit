@@ -2,6 +2,10 @@
 
 ### Fixed
 
+- Failed `Stream.create` calls leave the live stream count unchanged. If the hook
+  raises after creation succeeds, the stream is immediately submitted for
+  destruction and the original exception is preserved.
+
 - `Stream.launch_kernel` raises `Invalid_argument` for grid and block dimensions
   or shared memory sizes outside the unsigned 32-bit range, before they can wrap.
 
