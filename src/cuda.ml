@@ -146,6 +146,16 @@ let check_freed ~func args =
    where there is no caller to handle it. *)
 let finalize cleanup value = try cleanup value with _ -> ()
 
+(* For a cleanup whose every step must run: [steps] passes each to its argument, which catches what
+   the step raises. The first exception is raised once all are done. *)
+let attempt_all steps =
+  let first_error = ref None in
+  steps (fun step ->
+      try step ()
+      with exn ->
+        if !first_error = None then first_error := Some (exn, Printexc.get_raw_backtrace ()));
+  match !first_error with None -> () | Some (exn, bt) -> Printexc.raise_with_backtrace exn bt
+
 (* Finishes a constructor after its driver call: runs the call's hook, then [own], which wraps the
    handle and registers its finalizer. Until [own] returns nobody else can release what the driver
    created, so any exception before that releases it here, and still reaches the caller when
@@ -1354,15 +1364,30 @@ let with_live_stream ~func stream call =
   keep_alive stream;
   status
 
-let get_stream_context stream =
-  let open Ctypes in
-  let ctx = allocate_n cu_context ~count:1 in
+(* The hook has yet to hear of this call. *)
+let read_stream_context stream =
+  let ctx = Ctypes.allocate_n cu_context ~count:1 in
   let status = Cuda.cu_stream_get_ctx stream.stream ctx in
   keep_alive stream;
-  check "cu_stream_get_ctx" status;
-  !@ctx
+  (status, Ctypes.( !@ ) ctx)
 
-let set_current_context ctx = check "cu_ctx_set_current" @@ Cuda.cu_ctx_set_current ctx
+(* Makes the driver calls of [call] with [context] current, then makes the caller's context current
+   again. Returns the status of the push and, unless the driver refused that, what [call] returned
+   and the status of the pop. [call] must leave the hook to the caller of this function: it can
+   change the current context, so running it between the calls could make them in the wrong context
+   or pop the caller's.
+
+   Boundary: the finalizer of an unrelated value can still run between the calls, hook included. *)
+let with_context context call =
+  let popped = Ctypes.allocate_n cu_context ~count:1 in
+  let pushed = Cuda.cu_ctx_push_current context in
+  if not (is_success pushed) then (pushed, None)
+  else
+    match call () with
+    | result -> (pushed, Some (result, Cuda.cu_ctx_pop_current popped))
+    | exception exn ->
+        ignore (Cuda.cu_ctx_pop_current popped : result);
+        raise exn
 
 let query_event event =
   match Cuda.cu_event_query event with
@@ -1376,15 +1401,18 @@ let query_event event =
       check "cu_event_query" error;
       false
 
-let release_event event =
-  if not event.is_released then (
-    (* A hook may release this event reentrantly during stream destruction. Publish success before
-       the hook can raise and leave the outer cleanup to destroy a dead handle. *)
+(* Returns the status of the driver call, if the event needed one. The hook has yet to hear of it:
+   it can release this event reentrantly, and it can raise, so success is published first. *)
+let destroy_unreleased event =
+  if event.is_released then None
+  else
     let status = Cuda.cu_event_destroy event.event in
     if is_success status then (
       event.is_released <- true;
       event.owner <- None);
-    check "cu_event_destroy" status)
+    Some status
+
+let release_event event = Option.iter (check "cu_event_destroy") (destroy_unreleased event)
 
 (* Numbers the launches of the process. A number is taken after the driver accepted the launch, so a
    driver call that starts later covers it. *)
@@ -1422,19 +1450,32 @@ let release_lifetimes ~completed stream =
   in
   release ()
 
-let release_stream ?(attempt = fun f -> f ()) ~completed stream =
+(* The events are destroyed in the stream's context, since CUDA does not document that
+   [cuEventDestroy] works in another one. Every call is reported even if the hook raises or the
+   driver refuses one, and the first exception is raised at the end. An event that was not destroyed
+   stays with the stream, for the next synchronization. *)
+let release_stream ~completed stream =
   release_lifetimes ~completed stream;
-  let ctx_unset = ref true in
-  List.iter
-    (fun event ->
-      if not event.is_released then (
-        if !ctx_unset then
-          attempt (fun () ->
-              set_current_context @@ get_stream_context stream;
-              ctx_unset := false);
-        attempt (fun () -> release_event event)))
-    stream.owned_events;
-  stream.owned_events <- []
+  let unreleased event = not event.is_released in
+  (* Read before any hook runs: the hook can record another event, whose work is pending. *)
+  let covered = List.filter unreleased stream.owned_events in
+  if covered = [] then stream.owned_events <- []
+  else
+    attempt_all (fun attempt ->
+        let report message status = attempt (fun () -> check message status) in
+        let status, context = read_stream_context stream in
+        report "cu_stream_get_ctx" status;
+        if is_success status then (
+          let pushed, released =
+            with_context context (fun () -> List.filter_map destroy_unreleased covered)
+          in
+          stream.owned_events <- List.filter unreleased stream.owned_events;
+          report "cu_ctx_push_current" pushed;
+          Option.iter
+            (fun (destroyed, restored) ->
+              List.iter (report "cu_event_destroy") destroyed;
+              report "cu_ctx_pop_current" restored)
+            released))
 
 let no_stream =
   {
@@ -1588,7 +1629,7 @@ module Context = struct
     let open Ctypes in
     let open Unsigned.UInt in
     let flags = allocate uint zero in
-    check "cu_ctx_create" @@ Cuda.cu_ctx_get_flags flags;
+    check "cu_ctx_get_flags" @@ Cuda.cu_ctx_get_flags flags;
     let mask = Unsigned.UInt.of_int64 Cuda_ffi.Types_generated.cu_ctx_flags_mask in
     let rec unfold flags remaining =
       match remaining with
@@ -1637,7 +1678,7 @@ module Context = struct
     !@ctx
 
   let push_current ctx = check "cu_ctx_push_current" @@ Cuda.cu_ctx_push_current ctx
-  let set_current = set_current_context
+  let set_current ctx = check "cu_ctx_set_current" @@ Cuda.cu_ctx_set_current ctx
 
   let get_primary device =
     let open Ctypes in
@@ -1701,31 +1742,20 @@ module Context = struct
     Unsigned.Size_t.to_int !@value
 end
 
-(* Makes the driver call [release] with [context] current, and runs [refused] unless it succeeded.
-   The hook hears of the push, the release and the pop only afterwards: it can change the current
-   context, so running it between them could release in the wrong context or pop the caller's. An
-   exception from one report hides neither the other reports nor an exception that the caller of
-   this function is already handling.
-
-   Boundary: the finalizer of an unrelated value can still run between the calls, hook included. *)
+(* Makes the driver call [release] by [with_context], and runs [refused] unless it succeeded. Then
+   the hook hears of the push, the release and the pop. An exception from one report hides neither
+   the other reports nor an exception that the caller of this function is already handling. *)
 let release_in_context context message ~refused release =
-  let popped = Ctypes.allocate_n cu_context ~count:1 in
   let report message status = finalize (check message) status in
-  let pushed = Cuda.cu_ctx_push_current context in
-  if is_success pushed then (
-    match release () with
-    | released ->
-        let restored = Cuda.cu_ctx_pop_current popped in
-        if not (is_success released) then refused ();
-        report "cu_ctx_push_current" pushed;
-        report message released;
-        report "cu_ctx_pop_current" restored
-    | exception exn ->
-        ignore (Cuda.cu_ctx_pop_current popped : result);
-        raise exn)
-  else (
-    refused ();
-    report "cu_ctx_push_current" pushed)
+  match with_context context release with
+  | pushed, Some (released, restored) ->
+      if not (is_success released) then refused ();
+      report "cu_ctx_push_current" pushed;
+      report message released;
+      report "cu_ctx_pop_current" restored
+  | pushed, None ->
+      refused ();
+      report "cu_ctx_push_current" pushed
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
 
@@ -2689,12 +2719,7 @@ module Stream = struct
       in
       close_gate ();
       (* Destruction is one-shot. No later call can pick up a skipped cleanup step. *)
-      let first_error = ref None in
-      let attempt f =
-        try f ()
-        with exn ->
-          if !first_error = None then first_error := Some (exn, Printexc.get_raw_backtrace ())
-      in
+      attempt_all @@ fun attempt ->
       (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
          until all queued GPU work completes. Ignore only the synchronization status: the hook
          itself may raise [Cuda_error]. *)
@@ -2724,9 +2749,8 @@ module Stream = struct
          not ask: keep them for the rest of the process. *)
       if not drained then
         remember ~context:completed.context undrained_lifetimes (Atomic.get stream.args_lifetimes);
-      release_stream ~attempt ~completed stream;
-      attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream);
-      match !first_error with None -> () | Some (exn, bt) -> Printexc.raise_with_backtrace exn bt)
+      attempt (fun () -> release_stream ~completed stream);
+      attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream))
 
   let create ?(non_blocking = false) ?(lower_priority = 0) () =
     let open Ctypes in
@@ -2767,7 +2791,10 @@ module Stream = struct
 
   let get_context stream =
     check_freed ~func:"Stream.get_context" [ ("stream", stream.destroyed) ];
-    get_stream_context stream
+    let status, context = read_stream_context stream in
+    check "cu_stream_get_ctx" status;
+    keep_alive stream;
+    context
 
   let get_id stream =
     let open Ctypes in

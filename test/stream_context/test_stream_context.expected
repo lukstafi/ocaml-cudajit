@@ -1,0 +1,9 @@
+Stream.synchronize in another context: PASS
+Stream.synchronize in no context: PASS
+Stream.destroy in another context: PASS
+Stream.destroy in no context: PASS
+finalizer in another context: PASS
+finalizer in no context: PASS
+Stream.synchronize with a raising hook: PASS
+Stream.destroy with a raising hook: PASS
+event recorded during the release: PASS

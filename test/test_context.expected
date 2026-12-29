@@ -25,6 +25,7 @@ Context limits tests completed
 
 === Context Flags Tests ===
 Context flags: (LMEM_RESIZE_TO_MAX)
+Hook message: cu_ctx_get_flags
 Context flags tests completed
 
 === Context Synchronization Tests ===

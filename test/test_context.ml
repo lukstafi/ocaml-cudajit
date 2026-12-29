@@ -113,6 +113,17 @@ let test_context_flags () =
     let flags = Context.get_flags () in
     Printf.printf "Context flags: %s\n" (Sexplib0.Sexp.to_string_hum (Context.sexp_of_flags flags));
 
+    let previous = !cuda_call_hook in
+    (* Finalizers of earlier contexts can call the hook as well. *)
+    let hook ~message ~status:_ =
+      if message = "cu_ctx_get_flags" || message = "cu_ctx_create" then
+        Printf.printf "Hook message: %s\n" message
+    in
+    cuda_call_hook := Some hook;
+    Fun.protect
+      ~finally:(fun () -> cuda_call_hook := previous)
+      (fun () -> ignore (Context.get_flags ()));
+
     Printf.printf "Context flags tests completed\n")
   else Printf.printf "No devices available for context flags testing\n"
 
