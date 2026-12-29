@@ -1368,7 +1368,7 @@ type stream = {
       (* What the queued work uses. The finalizer of the stream holds this too: OCaml can otherwise
          finalize the arguments before the stream, when one collection finds them all, and only the
          stream's finalizer waits for the work. Nothing in it may hold the stream. *)
-  mutable owned_events : delimited_event list;
+  owned_events : delimited_event list Atomic.t;
   stream : cu_stream;
   keep_ctx_alive : cu_context option;
       (* Retains the OCaml value whose finalizer destroys the owning context (see
@@ -1400,7 +1400,10 @@ let sexp_of_stream
     [
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "args_lifetimes"; Sexplib0.Sexp.Atom "<opaque>" ];
       Sexplib0.Sexp.List
-        [ Sexplib0.Sexp.Atom "owned_events"; sexp_of_list sexp_of_delimited_event owned_events ];
+        [
+          Sexplib0.Sexp.Atom "owned_events";
+          sexp_of_list sexp_of_delimited_event (Atomic.get owned_events);
+        ];
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "stream"; sexp_of_cu_stream stream ];
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "destroyed"; sexp_of_atomic_bool destroyed ];
     ]
@@ -1466,10 +1469,14 @@ let release_event event = Option.iter (check "cu_event_destroy") (destroy_unrele
    driver call that starts later covers it. *)
 let next_serial = Atomic.make 0
 
-let rec retain_only pending lifetimes =
-  let old = Atomic.get lifetimes in
-  if not (Atomic.compare_and_set lifetimes old (List.filter pending old)) then
-    retain_only pending lifetimes
+(* Atomic, since a finalizer or its hook can use the same stream at any allocation. *)
+let rec add_to list item =
+  let old = Atomic.get list in
+  if not (Atomic.compare_and_set list old (item :: old)) then add_to list item
+
+let rec retain_only pending list =
+  let old = Atomic.get list in
+  if not (Atomic.compare_and_set list old (List.filter pending old)) then retain_only pending list
 
 let drop_ended lifetimes = retain_only (fun record -> not (is_ended record.launched_in)) lifetimes
 
@@ -1477,12 +1484,7 @@ let remember ~origin lifetimes value =
   let record =
     { launched_in = origin; serial = Atomic.fetch_and_add next_serial 1; value = Remember value }
   in
-  (* Atomic, since a finalizer or its hook can use the same stream at any allocation. *)
-  let rec add () =
-    let old = Atomic.get lifetimes in
-    if not (Atomic.compare_and_set lifetimes old (record :: old)) then add ()
-  in
-  add ();
+  add_to lifetimes record;
   (* A reset since the launch has not seen the record. *)
   if is_ended origin then drop_ended lifetimes
 
@@ -1510,8 +1512,8 @@ let release_lifetimes ~completed stream =
 let forget_released stream =
   List.iter
     (fun (event : delimited_event) -> if is_released event then mark_released event)
-    stream.owned_events;
-  stream.owned_events <- List.filter (fun event -> not event.is_released) stream.owned_events
+    (Atomic.get stream.owned_events);
+  retain_only (fun event -> not event.is_released) stream.owned_events
 
 (* The events are destroyed in the stream's context, since CUDA does not document that
    [cuEventDestroy] works in another one. Every call is reported even if the hook raises or the
@@ -1544,7 +1546,7 @@ let release_stream ~completed stream =
 let no_stream =
   {
     args_lifetimes = Atomic.make [];
-    owned_events = [];
+    owned_events = Atomic.make [];
     stream = Ctypes.(coerce (ptr void) cu_stream null);
     keep_ctx_alive = None;
     origin = endless;
@@ -1642,7 +1644,7 @@ let in_current_context stream call =
 
 (* Makes a check on [stream] in the same way, and returns what it covers. *)
 let check_completed stream call =
-  let before = Atomic.get next_serial and events = stream.owned_events in
+  let before = Atomic.get next_serial and events = Atomic.get stream.owned_events in
   let status, origin = in_current_context stream call in
   (status, { checked_in = origin; before; events })
 
@@ -2712,7 +2714,7 @@ module Stream = struct
           ( tot + 1,
             (if not (is_released e) then unr + 1 else unr),
             if (not (is_released e)) && query_event e.event then unf + 1 else unf ))
-        (0, 0, 0) stream.owned_events
+        (0, 0, 0) (Atomic.get stream.owned_events)
     in
     (* The stream's finalizer destroys the events. *)
     keep_alive stream;
@@ -2808,7 +2810,7 @@ module Stream = struct
         {
           checked_in = stream.origin;
           before = Atomic.get next_serial;
-          events = stream.owned_events;
+          events = Atomic.get stream.owned_events;
         }
       in
       let synchronized = ref CUDA_ERROR_UNKNOWN in
@@ -2861,7 +2863,7 @@ module Stream = struct
           let owner =
             {
               args_lifetimes;
-              owned_events = [];
+              owned_events = Atomic.make [];
               stream = !@stream;
               keep_ctx_alive;
               origin;
@@ -3134,7 +3136,7 @@ module Delimited_event = struct
         check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
         let owner = Some (Remember (stream, keep_ctx_alive)) in
         let result = { event; origin; is_released = false; owner } in
-        stream.owned_events <- result :: stream.owned_events;
+        add_to stream.owned_events result;
         (* A reset since the driver call has not seen the event. *)
         if is_ended origin then forget_released stream;
         result)

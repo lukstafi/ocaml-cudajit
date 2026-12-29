@@ -87,14 +87,17 @@ static inline int cudajit_ended(const uint64_t *origin) {
 
 /* Before the driver call, and without holding the lock over it: loading a
    module can take long. What is made while another thread resets the context
-   then counts as destroyed. */
-static inline void cudajit_read_origin(uint64_t *origin) {
+   then counts as destroyed. The driver call must not follow a refusal: what it
+   makes would have no origin that a reset or a check could end. */
+static inline CUresult cudajit_read_origin(uint64_t *origin) {
   CUcontext context = NULL;
-  if (cuCtxGetCurrent(&context) != CUDA_SUCCESS) context = NULL;
+  const CUresult status = cuCtxGetCurrent(&context);
+  if (status != CUDA_SUCCESS) context = NULL;
   origin[0] = (uint64_t)(uintptr_t)context;
   cudajit_share(&cudajit_resets_lock);
   origin[1] = cudajit_resets;
   cudajit_unshare(&cudajit_resets_lock);
+  return status;
 }
 
 /* Resets the primary context [context] of [dev]. */
@@ -125,75 +128,77 @@ static inline CUresult cudajit_cuDevicePrimaryCtxReset(CUdevice dev, CUcontext c
 /* What is made. */
 
 static inline CUresult cudajit_cuMemAlloc_in(CUdeviceptr *ptr, size_t size, uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuMemAlloc(ptr, size);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuMemAlloc(ptr, size) : status;
 }
 
 static inline CUresult cudajit_cuMemAllocAsync_in(CUdeviceptr *ptr, size_t size, CUstream stream,
                                                   uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuMemAllocAsync(ptr, size, stream);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuMemAllocAsync(ptr, size, stream) : status;
 }
 
 static inline CUresult cudajit_cuModuleLoadDataEx_in(CUmodule *module, const void *image,
                                                      unsigned int count, CUjit_option *options,
                                                      void **values, uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuModuleLoadDataEx(module, image, count, options, values);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuModuleLoadDataEx(module, image, count, options, values) : status;
 }
 
 static inline CUresult cudajit_cuModuleGetGlobal_in(CUdeviceptr *ptr, size_t *size, CUmodule module,
                                                     const char *name, uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuModuleGetGlobal(ptr, size, module, name);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuModuleGetGlobal(ptr, size, module, name) : status;
 }
 
 static inline CUresult cudajit_cuStreamCreateWithPriority_in(CUstream *stream, unsigned int flags,
                                                              int priority, uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuStreamCreateWithPriority(stream, flags, priority);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuStreamCreateWithPriority(stream, flags, priority) : status;
 }
 
 static inline CUresult cudajit_cuEventCreate_in(CUevent *event, unsigned int flags,
                                                 uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuEventCreate(event, flags);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuEventCreate(event, flags) : status;
 }
 
+/* The origin of a graph is that of the captured stream. So this one only tells
+   which context to retain, and need not be known. */
 static inline CUresult cudajit_cuStreamEndCapture_in(CUstream stream, CUgraph *graph,
                                                      uint64_t *origin) {
-  cudajit_read_origin(origin);
+  (void)cudajit_read_origin(origin);
   return cuStreamEndCapture(stream, graph);
 }
 
 static inline CUresult cudajit_cuGraphInstantiateWithFlags_in(CUgraphExec *exec, CUgraph graph,
                                                               unsigned long long flags,
                                                               uint64_t *origin) {
-  cudajit_read_origin(origin);
+  (void)cudajit_read_origin(origin);
   return cuGraphInstantiateWithFlags(exec, graph, flags);
 }
 
 /* Launches and checks. */
 
 static inline CUresult cudajit_cuCtxSynchronize_in(uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuCtxSynchronize();
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuCtxSynchronize() : status;
 }
 
 static inline CUresult cudajit_cuStreamSynchronize_in(CUstream stream, uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuStreamSynchronize(stream);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuStreamSynchronize(stream) : status;
 }
 
 static inline CUresult cudajit_cuStreamQuery_in(CUstream stream, uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuStreamQuery(stream);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuStreamQuery(stream) : status;
 }
 
 static inline CUresult cudajit_cuGraphLaunch_in(CUgraphExec exec, CUstream stream,
                                                 uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuGraphLaunch(exec, stream);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuGraphLaunch(exec, stream) : status;
 }
 
 static inline CUresult cudajit_cuLaunchKernel_in(CUfunction f, unsigned int gx, unsigned int gy,
@@ -201,8 +206,8 @@ static inline CUresult cudajit_cuLaunchKernel_in(CUfunction f, unsigned int gx, 
                                                  unsigned int bz, unsigned int shared,
                                                  CUstream stream, void **params, void **extra,
                                                  uint64_t *origin) {
-  cudajit_read_origin(origin);
-  return cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared, stream, params, extra);
+  const CUresult status = cudajit_read_origin(origin);
+  return status == CUDA_SUCCESS ? cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared, stream, params, extra) : status;
 }
 
 /* Clean-ups. */

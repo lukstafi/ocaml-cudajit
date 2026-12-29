@@ -7,6 +7,9 @@ let expect what condition = if not condition then failwith what
 (* For a case that could not make happen what it is about. *)
 exception Not_tested of string
 
+(* For a case that this version of OCaml cannot run. *)
+exception Skipped of string
+
 let collect () =
   Gc.full_major ();
   Gc.full_major ()
@@ -92,20 +95,15 @@ let at_allocation n action f =
     None
   in
   let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
-  (match ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker) with
-  | exception Failure _ -> raise (Not_tested "OCaml 5.0 to 5.2 lack Gc.Memprof")
-  | () -> ());
+  (match Scanf.sscanf Sys.ocaml_version "%d.%d" (fun major minor -> (major, minor)) with
+  | 5, (0 | 1 | 2) -> raise (Skipped "OCaml 5.0 to 5.2 lack Gc.Memprof")
+  | _ -> ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker));
   let result = Fun.protect ~finally:Gc.Memprof.stop f in
   (!allocations >= n, result)
 
 (* Runs [test 1], [test 2] and so on, as long as they reach that allocation. *)
 let at_each_allocation test =
-  let rec loop n =
-    if test n then loop (n + 1)
-    else (
-      Printf.eprintf "%d allocations\n%!" n;
-      expect "too few allocations" (n > 5))
-  in
+  let rec loop n = if test n then loop (n + 1) else expect "too few allocations" (n > 5) in
   loop 1
 
 (* [make] returns a value and what to call on it. The value from before a reset is dropped, or
@@ -615,6 +613,22 @@ let free_in_destroy () =
   expect_no_leak ();
   ignore (Sys.opaque_identity !kept)
 
+(* A finalizer's hook records another event at each allocation of a synchronization. *)
+let record_in_synchronize () =
+  let ctx = use_primary () in
+  let stream = Stream.create () in
+  at_each_allocation (fun n ->
+      let first = Delimited_event.record stream and second = ref None in
+      let action () = second := Some (Delimited_event.record stream) in
+      let reached, () = at_allocation n action (fun () -> Stream.synchronize stream) in
+      Stream.synchronize stream;
+      List.iter
+        (fun event ->
+          expect "the stream does not have the event" (Delimited_event.is_released event))
+        (first :: Option.to_list !second);
+      reached);
+  ignore (Sys.opaque_identity ctx)
+
 (* The driver's reset waits for a running kernel. Finalizers that start meanwhile, in another
    thread, wait for the outcome of the reset: the kernel may still use what they would free. *)
 let finalizers_during_reset () =
@@ -747,6 +761,7 @@ let cases =
     ("reset in Stream.mem_free", clean_up_interrupted default_stream_memory);
     ("Stream.destroy in Stream.mem_free", destroy_in_free);
     ("Stream.mem_free in Stream.destroy after a reset", free_in_destroy);
+    ("Delimited_event.record in Stream.synchronize", record_in_synchronize);
     ("finalizers during the reset", finalizers_during_reset);
     ("values of a created context", created_context);
   ]
@@ -763,10 +778,13 @@ let () =
       in
       ignore (Thread.create give_up ());
       init ();
-      try (List.assoc name cases) ()
-      with Not_tested why ->
-        prerr_endline ("Not tested: " ^ why);
-        exit 4)
+      try (List.assoc name cases) () with
+      | Not_tested why ->
+          prerr_endline ("Not tested: " ^ why);
+          exit 4
+      | Skipped why ->
+          prerr_endline ("Skipped: " ^ why);
+          exit 5)
   | _ ->
       let run (name, _) = Sys.command (Filename.quote_command Sys.executable_name [ name ]) in
       (* The cases mostly wait for the driver. *)
@@ -775,21 +793,19 @@ let () =
         (* The longest cases are the last ones. *)
         let i = Array.length statuses - 1 - Atomic.fetch_and_add next 1 in
         if i >= 0 then (
-          let start = Unix.gettimeofday () in
           statuses.(i) <- run (List.nth cases i);
-          Printf.eprintf "%.1f s, exit status %d: %s\n%!"
-            (Unix.gettimeofday () -. start)
-            statuses.(i)
-            (fst (List.nth cases i));
           work ())
       in
       List.iter Thread.join (List.init 4 (fun _ -> Thread.create work ()));
-      List.iteri
-        (fun i (name, _) ->
-          match statuses.(i) with
-          | 0 -> Printf.printf "%s: PASS\n" name
-          | 4 -> Printf.printf "%s: NOT TESTED\n" name
-          | status -> Printf.printf "%s: FAIL, exit status %d\n" name status)
-        cases;
-      let failed = Array.exists (fun status -> status <> 0 && status <> 4) statuses in
-      if failed then exit 1 else if Array.mem 4 statuses then exit 4
+      (* What passed is not listed, so that the expected output does not depend on the version. *)
+      let report i (name, _) =
+        match statuses.(i) with
+        | 0 -> ()
+        | 4 -> Printf.eprintf "%s: NOT TESTED\n" name
+        | 5 -> Printf.eprintf "%s: SKIPPED\n" name
+        | status -> Printf.eprintf "%s: FAIL, exit status %d\n" name status
+      in
+      List.iteri report cases;
+      if Array.for_all (fun status -> status = 0 || status = 5) statuses then
+        print_endline "Every case that this version of OCaml can run passed."
+      else exit 1
