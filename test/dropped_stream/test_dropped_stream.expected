@@ -1,5 +1,6 @@
 both dropped after a launch: PASS
 both dropped without a launch: PASS
+another stream's allocation dropped after a launch: PASS
 stream dropped before its allocation: PASS
 collected without a current context: PASS
 allocation dropped after destroy: PASS

@@ -16,9 +16,9 @@ let compile () =
   let ptx = Nvrtc.compile_to_ptx ~cu_src:source ~name:"spin" ~options:[] ~with_debug:false in
   Module.get_function (Module.load_data_ex ptx []) ~name:"spin"
 
-let launch kernel stream ptr =
+let launch kernel stream ptrs =
   Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
-    [ Stream.Tensor ptr ]
+    (List.map (fun ptr -> Stream.Tensor ptr) ptrs)
 
 let sync = "cu_stream_synchronize"
 let destroy = "cu_stream_destroy"
@@ -65,15 +65,17 @@ let test name ?(on_call = fun _ -> ()) ?(leaks = false) ~accept f =
   if holds_memory () <> leaks then failwith (name ^ ": wrong memory use");
   Printf.printf "%s: PASS\n%!" name
 
-let[@inline never] drop_both ?kernel () =
+(* The kernel uses the allocation of [other], if given. *)
+let[@inline never] drop_both ?kernel ?other () =
   let stream = Stream.create () in
-  let ptr = Stream.mem_alloc stream ~size_in_bytes in
-  Option.iter (fun kernel -> launch kernel stream ptr) kernel
+  let ptrs = List.map (Stream.mem_alloc ~size_in_bytes) (Option.to_list other @ [ stream ]) in
+  Option.iter Stream.synchronize other;
+  Option.iter (fun kernel -> launch kernel stream ptrs) kernel
 
 let[@inline never] drop_after kernel finish =
   let stream = Stream.create () in
   let ptr = Stream.mem_alloc stream ~size_in_bytes in
-  launch kernel stream ptr;
+  launch kernel stream [ ptr ];
   finish stream ptr;
   (* A collection inside [finish] must not find it dropped already. *)
   ignore (Sys.opaque_identity ptr)
@@ -81,7 +83,7 @@ let[@inline never] drop_after kernel finish =
 let[@inline never] launch_and_drop_stream kernel =
   let stream = Stream.create () in
   let ptr = Stream.mem_alloc stream ~size_in_bytes in
-  launch kernel stream ptr;
+  launch kernel stream [ ptr ];
   ptr
 
 let[@inline never] collect_between kernel collect =
@@ -97,7 +99,7 @@ let[@inline never] collect_between kernel collect =
 
 let[@inline never] record_and_drop kernel =
   let stream = Stream.create () in
-  launch kernel stream (Stream.mem_alloc stream ~size_in_bytes);
+  launch kernel stream [ Stream.mem_alloc stream ~size_in_bytes ];
   Delimited_event.record stream
 
 (* Collects at every allocation of [f], also between reading a stream's handle and the driver call
@@ -117,10 +119,22 @@ let () =
   let ctx = Context.get_primary (Device.get ~ordinal:0) in
   Context.set_current ctx;
   let kernel = compile () in
-  (* When one collection finds both, OCaml can run either finalizer first. *)
+  (* The stream orders a free on itself after its own work, so it can also come first. *)
   let either_order = [ [ sync; destroy; free ]; [ free_async; sync; destroy ] ] in
   test "both dropped after a launch" ~accept:either_order (fun () -> drop_both ~kernel ());
   test "both dropped without a launch" ~accept:either_order (fun () -> drop_both ());
+  (* The launch must finish before the free on the other stream, which does not wait for it. *)
+  test "another stream's allocation dropped after a launch"
+    ~accept:
+      [
+        [ sync; sync; destroy; free_async; free; sync; destroy ];
+        [ sync; sync; destroy; free; free_async; sync; destroy ];
+      ]
+    (fun () ->
+      let other = Stream.create () in
+      drop_both ~kernel ~other ();
+      collect ();
+      Stream.destroy other);
   test "stream dropped before its allocation"
     ~accept:[ [ sync; destroy; free ] ]
     (fun () -> collect_between kernel collect);
@@ -149,11 +163,11 @@ let () =
           Stream.destroy stream;
           Stream.mem_free stream ptr));
   test "event dropped with both"
-    ~accept:[ [ sync; event_destroy; destroy; free ]; [ free_async; sync; event_destroy; destroy ] ]
+    ~accept:[ [ sync; event_destroy; destroy; free ] ]
     (fun () -> ignore (record_and_drop kernel));
   (* Its stream's finalizer would destroy the event, so it waits until the event is released. *)
   test "event kept when both are dropped"
-    ~accept:(List.map (List.cons event_destroy) either_order)
+    ~accept:[ [ event_destroy; sync; destroy; free ] ]
     (fun () ->
       let live = Stream.get_total_live_streams () in
       let event = record_and_drop kernel in
