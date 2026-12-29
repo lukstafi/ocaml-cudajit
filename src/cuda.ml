@@ -1299,7 +1299,7 @@ type free_gate = {
 let open_gate () = { async_frees = Atomic.make 0; deferred_frees = Atomic.make (Deferred []) }
 
 type stream = {
-  args_lifetimes : (lifetime list ref[@sexp.opaque]);
+  args_lifetimes : (lifetime list Atomic.t[@sexp.opaque]);
       (* What the queued work uses. The finalizer of the stream holds this too: OCaml can otherwise
          finalize the arguments before the stream, when one collection finds them all, and only the
          stream's finalizer waits for the work. Nothing in it may hold the stream. *)
@@ -1382,8 +1382,34 @@ let release_event event =
       event.owner <- None);
     check "cu_event_destroy" status)
 
-let release_stream ?(attempt = fun f -> f ()) stream =
-  stream.args_lifetimes := [];
+(* Atomic, since a finalizer or its hook can use the same stream at any allocation. *)
+let rec remember lifetimes value =
+  let old = Atomic.get lifetimes in
+  if not (Atomic.compare_and_set lifetimes old (Remember value :: old)) then
+    remember lifetimes value
+
+(* Retains [value] for a launch that the driver accepted. The hook only runs afterwards: it can
+   raise, and the caller can then drop [value] while the work is queued. *)
+let check_launch message status stream value =
+  if is_success status then remember stream.args_lifetimes value;
+  check message status
+
+(* The records consed onto the lifetimes [l] since [baseline] was read from them. *)
+let rec lifetimes_since baseline l =
+  if l == baseline then []
+  else match l with [] -> [] | r :: tl -> r :: lifetimes_since baseline tl
+
+(* Lets go of the records in [completed], read before the driver call that found the stream's work
+   complete. That call's hook can launch again, which adds records of pending work. *)
+let rec release_lifetimes ~completed stream =
+  let lifetimes = Atomic.get stream.args_lifetimes in
+  if
+    not
+      (Atomic.compare_and_set stream.args_lifetimes lifetimes (lifetimes_since completed lifetimes))
+  then release_lifetimes ~completed stream
+
+let release_stream ?(attempt = fun f -> f ()) ~completed stream =
+  release_lifetimes ~completed stream;
   let ctx_unset = ref true in
   List.iter
     (fun event ->
@@ -1398,7 +1424,7 @@ let release_stream ?(attempt = fun f -> f ()) stream =
 
 let no_stream =
   {
-    args_lifetimes = ref [];
+    args_lifetimes = Atomic.make [];
     owned_events = [];
     stream = Ctypes.(coerce (ptr void) cu_stream null);
     keep_ctx_alive = None;
@@ -1596,8 +1622,9 @@ module Context = struct
         ctx)
 
   let synchronize () =
+    let completed = Atomic.get no_stream.args_lifetimes in
     check "cu_ctx_synchronize" @@ Cuda.cu_ctx_synchronize ();
-    release_stream no_stream
+    release_stream ~completed no_stream
 
   let disable_peer_access ctx =
     check "cu_ctx_disable_peer_access" @@ Cuda.cu_ctx_disable_peer_access ctx
@@ -2396,11 +2423,12 @@ module Stream = struct
      [cuStreamSynchronize] that succeeded. Until its outcome is known, the free is left to
      [destroy].
 
-     Another stream's launch can use the memory too. It retains its arguments until that stream is
-     synchronized: see [args_lifetimes].
-
      If that synchronization failed, nothing tells when the memory is idle, so a finalizer never
-     frees it. An explicit [mem_free] afterwards is the caller's decision. *)
+     frees it. An explicit [mem_free] afterwards is the caller's decision.
+
+     Another stream's launch can use the memory too. It retains its arguments until that stream is
+     synchronized: see [args_lifetimes]. Boundary: no other operation retains its pointers, so using
+     the memory for one on another stream is the caller's to order against the free. *)
   let free_ordered ~finalizer handle gate (Deviceptr { ptr; freed } as allocation) =
     if Atomic.compare_and_set freed false true then
       (* Enter the gate (see [async_frees]) or find it closed. Checking [destroyed] instead would
@@ -2567,17 +2595,17 @@ module Stream = struct
         kernel_params
     in
     let c_kernel_params = c_params |> CArray.of_list (p void) in
-    check "cu_launch_kernel"
-    @@ with_live_stream ~func:"Stream.launch_kernel" stream (fun handle ->
-        Cuda.cu_launch_kernel kernel.Module.func (i2u grid_dim_x) (i2u grid_dim_y) (i2u grid_dim_z)
-          (i2u block_dim_x) (i2u block_dim_y) (i2u block_dim_z) (i2u shared_mem_bytes) handle
-          (CArray.start c_kernel_params)
-        @@ coerce (p void) (p @@ ptr void) null);
+    let status =
+      with_live_stream ~func:"Stream.launch_kernel" stream (fun handle ->
+          Cuda.cu_launch_kernel kernel.Module.func (i2u grid_dim_x) (i2u grid_dim_y)
+            (i2u grid_dim_z) (i2u block_dim_x) (i2u block_dim_y) (i2u block_dim_z)
+            (i2u shared_mem_bytes) handle (CArray.start c_kernel_params)
+          @@ coerce (p void) (p @@ ptr void) null)
+    in
     (* Remembering [kernel] keeps the module (via [keep_module_alive]) from being unloaded both
        during this call -- destructuring the record earlier would let the GC collect it while
        [c_params] is being allocated -- and while the launched kernel is still queued. *)
-    stream.args_lifetimes :=
-      Remember (kernel, orig_params, c_params, c_kernel_params) :: !(stream.args_lifetimes)
+    check_launch "cu_launch_kernel" status stream (kernel, orig_params, c_params, c_kernel_params)
 
   type attach_mem = GLOBAL | HOST | SINGLE_stream
 
@@ -2608,6 +2636,7 @@ module Stream = struct
 
   let total_live_streams = Atomic.make 0
   let get_total_live_streams () = Atomic.get total_live_streams
+  let undrained_lifetimes = Atomic.make []
 
   let destroy stream =
     (* The compare-and-set makes destruction idempotent and race-free between an eager [destroy] and
@@ -2636,6 +2665,7 @@ module Stream = struct
       (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
          until all queued GPU work completes. Ignore only the synchronization status: the hook
          itself may raise [Cuda_error]. *)
+      let completed = Atomic.get stream.args_lifetimes in
       let synchronized = ref CUDA_ERROR_UNKNOWN in
       attempt (fun () ->
           synchronized := Cuda.cu_stream_synchronize stream.stream;
@@ -2657,7 +2687,10 @@ module Stream = struct
                     raise
                     @@ Cuda_error { status = !synchronized; message = "cu_stream_synchronize" })))
             ptrs);
-      release_stream ~attempt stream;
+      (* Nothing tells when the device is done with the arguments, and their own finalizers would
+         not ask: keep them for the rest of the process. *)
+      if not drained then remember undrained_lifetimes completed;
+      release_stream ~attempt ~completed stream;
       attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream);
       match !first_error with None -> () | Some (exn, bt) -> Printexc.raise_with_backtrace exn bt)
 
@@ -2676,7 +2709,7 @@ module Stream = struct
       own_created "cu_stream_create_with_priority" status
         ~release:(fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy !@stream)
         (fun () ->
-          let args_lifetimes = ref [] in
+          let args_lifetimes = Atomic.make [] in
           let owner =
             {
               args_lifetimes;
@@ -2710,6 +2743,7 @@ module Stream = struct
     Unsigned.UInt64.of_int64 @@ Unsigned.ULLong.to_int64 !@id
 
   let is_ready stream =
+    let completed = Atomic.get stream.args_lifetimes in
     match with_live_stream ~func:"Stream.is_ready" stream Cuda.cu_stream_query with
     | CUDA_ERROR_NOT_READY ->
         check "cu_stream_query" CUDA_SUCCESS;
@@ -2717,13 +2751,14 @@ module Stream = struct
     | e ->
         check "cu_stream_query" e;
         (* We do not destroy delimited events, but any kernel arguments no longer needed. *)
-        stream.args_lifetimes := [];
+        release_lifetimes ~completed stream;
         true
 
   let synchronize stream =
+    let completed = Atomic.get stream.args_lifetimes in
     check "cu_stream_synchronize"
     @@ with_live_stream ~func:"Stream.synchronize" stream Cuda.cu_stream_synchronize;
-    release_stream stream
+    release_stream ~completed stream
 
   let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed })
       ~size_in_bytes stream =
@@ -2991,27 +3026,24 @@ module Graph = struct
     | RELAXED -> CU_STREAM_CAPTURE_MODE_RELAXED
 
   let begin_capture ?(mode = GLOBAL) stream =
-    check "cu_stream_begin_capture"
-    @@ with_live_stream ~func:"Graph.begin_capture" stream (fun handle ->
-        Cuda.cu_stream_begin_capture handle (cu_of_capture_mode mode));
-    stream.capture_baseline <- Some !(stream.args_lifetimes)
+    let status =
+      with_live_stream ~func:"Graph.begin_capture" stream (fun handle ->
+          Cuda.cu_stream_begin_capture handle (cu_of_capture_mode mode))
+    in
+    (* Before the hook, whose launches on [stream] are captured too. *)
+    if is_success status then stream.capture_baseline <- Some (Atomic.get stream.args_lifetimes);
+    check "cu_stream_begin_capture" status
 
   let destroy (Graph { graph; destroyed; captured_lifetimes = _ }) =
     if Atomic.compare_and_set destroyed false true then
       check "cu_graph_destroy" @@ Cuda.cu_graph_destroy graph
-
-  (* The records consed onto [args_lifetimes] since the [baseline] snapshot: the operations captured
-     between [begin_capture] and [end_capture]. *)
-  let rec lifetimes_since baseline l =
-    if l == baseline then []
-    else match l with [] -> [] | r :: tl -> r :: lifetimes_since baseline tl
 
   let end_capture stream =
     let open Ctypes in
     let baseline = match stream.capture_baseline with Some b -> b | None -> [] in
     stream.capture_baseline <- None;
     (* Read before the hook runs: it can synchronize the stream, which drops these records. *)
-    let captured_lifetimes = lifetimes_since baseline !(stream.args_lifetimes) in
+    let captured_lifetimes = lifetimes_since baseline (Atomic.get stream.args_lifetimes) in
     let keep_ctx_alive = keep_alive_current_context () in
     let graph = allocate_n cu_graph ~count:1 in
     let status =
@@ -3054,12 +3086,11 @@ module Graph = struct
 
   let launch (Exec { exec; destroyed; captured_lifetimes = _ } as exec_value) stream =
     check_freed ~func:"Graph.launch" [ ("exec", destroyed) ];
-    check "cu_graph_launch"
-    @@ with_live_stream ~func:"Graph.launch" stream (Cuda.cu_graph_launch exec);
+    let status = with_live_stream ~func:"Graph.launch" stream (Cuda.cu_graph_launch exec) in
     (* Retaining [exec_value] until the stream synchronizes (mirroring [Stream.launch_kernel]'s
        argument retention) keeps the GC finalizer from destroying the executable graph — and,
        through it, the captured operations' resources — while the launch is still pending. *)
-    stream.args_lifetimes := Remember exec_value :: !(stream.args_lifetimes)
+    check_launch "cu_graph_launch" status stream exec_value
 
   type mem_attribute = USED_MEM_CURRENT | USED_MEM_HIGH | RESERVED_MEM_CURRENT | RESERVED_MEM_HIGH
 

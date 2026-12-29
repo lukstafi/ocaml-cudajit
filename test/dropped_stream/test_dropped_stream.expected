@@ -27,6 +27,14 @@ cu_mem_free_async on the last use of a stream: PASS
 cu_event_query on the last use of a stream: PASS
 cu_event_query on the last use of an event: PASS
 cu_stream_wait_event on the last use of an event: PASS
+hook raising on a kernel launch: PASS
+hook raising on a graph launch: PASS
+hook launching on a synchronization: PASS
+hook launching on a query: PASS
+hook launching on a context synchronization: PASS
+hook launching on the start of a capture: PASS
+explicit free during a refused synchronization: PASS
 allocation dropped after a refused synchronization: PASS
 allocation dropped during a refused synchronization: PASS
-explicit free during a refused synchronization: PASS
+another stream's allocation after a refused synchronization: PASS
+a destroyed stream's allocation after a refused synchronization: PASS

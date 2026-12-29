@@ -25,6 +25,8 @@ let destroy = "cu_stream_destroy"
 let event_destroy = "cu_event_destroy"
 let free_async = "cu_mem_free_async"
 let free = "cu_mem_free"
+let exec_destroy = "cu_graph_exec_destroy"
+let context_sync = "cu_ctx_synchronize"
 
 let collect () =
   Gc.full_major ();
@@ -40,13 +42,16 @@ let holds_memory () =
   let pool = Mem_pool.get_current (Device.get ~ordinal:0) in
   Mem_pool.get_attribute pool Mem_pool.RESERVED_MEM_CURRENT <> Unsigned.UInt64.zero
 
-(* Runs [f], collects, and compares the clean-up calls, which the driver accepted or refused. *)
-let test name ?(on_call = fun _ -> ()) ?(leaks = false) ~accept f =
+(* Runs [f], collects, and compares the clean-up calls, which the driver accepted or refused. After
+   the first case that [leaks], the pool says nothing about later ones: they pass [None]. *)
+let test name ?(on_call = fun _ -> ()) ?(leaks = Some false) ~accept f =
   let calls = ref [] in
   let live = Stream.get_total_live_streams () in
   let hook ~message ~status =
-    if List.mem message [ sync; destroy; event_destroy; free_async; free ] then
-      calls := (if is_success status then message else message ^ " refused") :: !calls;
+    if
+      List.mem message
+        [ sync; destroy; event_destroy; free_async; free; exec_destroy; context_sync ]
+    then calls := (if is_success status then message else message ^ " refused") :: !calls;
     on_call message
   in
   let previous = !cuda_call_hook in
@@ -62,7 +67,9 @@ let test name ?(on_call = fun _ -> ()) ?(leaks = false) ~accept f =
   if not (List.mem calls accept) then
     failwith (Printf.sprintf "%s: unexpected clean-up [%s]" name (String.concat "; " calls));
   if Stream.get_total_live_streams () <> live then failwith (name ^ ": wrong live count");
-  if holds_memory () <> leaks then failwith (name ^ ": wrong memory use");
+  Option.iter
+    (fun leaks -> if holds_memory () <> leaks then failwith (name ^ ": wrong memory use"))
+    leaks;
   Printf.printf "%s: PASS\n%!" name
 
 (* The kernel uses the allocation of [other], if given. *)
@@ -252,33 +259,138 @@ let () =
   on_last_use "cu_stream_wait_event" ~clean_up ~of_ (fun stream ->
       Delimited_event.wait waiting (Delimited_event.record stream));
   Stream.destroy waiting;
+  (* A launch retains its arguments whatever the hook does. The allocation is another stream's,
+     whose free would not wait for the launch, and it is dropped by the end of [launch]. *)
+  let test_retained name ?(stream = fun () -> Stream.create ()) ?(finish = Stream.destroy) ?on_call
+      ~accept launch =
+    let on_call = Option.map (fun on_call message -> on_call !kept_ptr message) on_call in
+    test name ?on_call
+      ~accept:(List.map (fun calls -> (sync :: calls) @ [ sync; destroy ]) accept)
+      (fun () ->
+        let other = Stream.create () in
+        let stream = stream () in
+        kept_ptr := Some (Stream.mem_alloc other ~size_in_bytes);
+        Stream.synchronize other;
+        launch stream;
+        drop_ptr ();
+        finish stream;
+        collect ();
+        Stream.destroy other)
+  in
+  let exception Hook in
+  let raise_at operation _ message = if message = operation then raise Hook in
+  let expect_hook f = match f () with () -> failwith "missing exception" | exception Hook -> () in
+  let launch_kept stream = launch kernel stream [ Option.get !kept_ptr ] in
+  test_retained "hook raising on a kernel launch" ~on_call:(raise_at "cu_launch_kernel")
+    ~accept:[ [ sync; destroy; free_async ] ]
+    (fun stream -> expect_hook (fun () -> launch_kept stream));
+  let capture stream launch =
+    Graph.begin_capture stream;
+    launch ();
+    let graph = Graph.end_capture stream in
+    (* Leaves the graph alone to retain what it captured. *)
+    Stream.synchronize stream;
+    Graph.instantiate graph
+  in
+  test_retained "hook raising on a graph launch" ~on_call:(raise_at "cu_graph_launch")
+    ~accept:
+      [
+        [ sync; sync; destroy; exec_destroy; free_async ];
+        [ sync; sync; destroy; free_async; exec_destroy ];
+      ]
+    (fun stream ->
+      let exec = capture stream (fun () -> launch_kept stream) in
+      expect_hook (fun () -> Graph.launch exec stream));
+  (* Launches once, from the hook of [operation]. *)
+  let launching_at operation stream =
+    let launched = ref false in
+    fun ptr message ->
+      if message = operation && Option.is_some ptr && Option.is_some !stream && not !launched then (
+        launched := true;
+        launch_kept (Option.get !stream))
+  in
+  let launching name operation ?finish ?stream ~accept run =
+    let launching_stream = ref None in
+    test_retained name ?finish ?stream ~accept ~on_call:(launching_at operation launching_stream)
+      (fun stream ->
+        launching_stream := Some stream;
+        run stream;
+        launching_stream := None)
+  in
+  launching "hook launching on a synchronization" sync
+    ~accept:[ [ sync; sync; destroy; free_async ] ]
+    Stream.synchronize;
+  launching "hook launching on a query" "cu_stream_query"
+    ~accept:[ [ sync; destroy; free_async ] ]
+    (fun stream -> if not (Stream.is_ready stream) then failwith "an idle stream is not ready");
+  launching "hook launching on a context synchronization" context_sync
+    ~stream:(fun () -> Stream.no_stream)
+    ~finish:(fun _ -> Context.synchronize ())
+    ~accept:[ [ context_sync; context_sync; free_async ] ]
+    (fun _ -> Context.synchronize ());
+  launching "hook launching on the start of a capture" "cu_stream_begin_capture"
+    ~accept:
+      [
+        [ sync; sync; exec_destroy; free_async; sync; destroy ];
+        [ sync; sync; free_async; exec_destroy; sync; destroy ];
+      ]
+    (fun stream ->
+      let exec = capture stream ignore in
+      drop_ptr ();
+      (* Shows in the calls that the graph retained the allocation until here. *)
+      Stream.synchronize stream;
+      ignore (Sys.opaque_identity exec));
   (* The driver refuses to synchronize a stream during its capture, which leaves no way to tell when
      the memory is idle. These cases come last, since they leave memory in the pool. *)
+  let refused = sync ^ " refused" in
   let destroy_capturing () =
     keep ();
     Graph.begin_capture (Option.get !kept_stream);
     destroy_kept ()
   in
-  test "allocation dropped after a refused synchronization" ~leaks:true
-    ~accept:[ [ sync ^ " refused"; destroy ] ]
-    (fun () ->
-      destroy_capturing ();
-      drop_ptr ());
   let destroy_refused () =
     match destroy_capturing () with
     | () -> failwith "expected the refusal of the synchronization"
     | exception Cuda_error { message; _ } when message = sync -> ()
   in
-  test "allocation dropped during a refused synchronization" ~leaks:true
-    ~accept:[ [ sync ^ " refused"; destroy ] ]
-    ~on_call:(fun message -> if message = sync then drop_ptr ())
-    destroy_refused;
-  test "explicit free during a refused synchronization" ~leaks:true
-    ~accept:[ [ sync ^ " refused"; destroy ] ]
+  test "explicit free during a refused synchronization"
+    ~accept:[ [ refused; destroy; free ] ]
     ~on_call:(fun message ->
       if message = sync then Stream.mem_free (Option.get !kept_stream) (Option.get !kept_ptr))
+    (fun () ->
+      destroy_refused ();
+      if Deviceptr.is_freed (Option.get !kept_ptr) then failwith "a free that did not happen";
+      Stream.mem_free (Option.get !kept_stream) (Option.get !kept_ptr);
+      kept_ptr := None);
+  test "allocation dropped after a refused synchronization" ~leaks:(Some true)
+    ~accept:[ [ refused; destroy ] ]
+    (fun () ->
+      destroy_capturing ();
+      drop_ptr ());
+  test "allocation dropped during a refused synchronization" ~leaks:None
+    ~accept:[ [ refused; destroy ] ]
+    ~on_call:(fun message -> if message = sync then drop_ptr ())
     destroy_refused;
-  if Deviceptr.is_freed (Option.get !kept_ptr) then failwith "a free that did not happen";
-  kept_ptr := None;
+  (* Launches with another stream's allocation, and drops both during a capture. *)
+  let[@inline never] drop_capturing ?(before_capture = ignore) other =
+    let stream = Stream.create () in
+    let ptr = Stream.mem_alloc other ~size_in_bytes in
+    Stream.synchronize other;
+    launch kernel stream [ ptr ];
+    before_capture other;
+    Graph.begin_capture stream
+  in
+  test "another stream's allocation after a refused synchronization" ~leaks:None
+    ~accept:[ [ sync; refused; destroy; sync; destroy ] ]
+    (fun () ->
+      let other = Stream.create () in
+      drop_capturing other;
+      collect ();
+      Stream.destroy other);
+  test "a destroyed stream's allocation after a refused synchronization" ~leaks:None
+    ~accept:[ [ sync; sync; destroy; refused; destroy ] ]
+    (fun () ->
+      let other = Stream.create () in
+      drop_capturing ~before_capture:Stream.destroy other);
   kept_stream := None;
   ignore (Sys.opaque_identity (ctx, ptr, host, event))

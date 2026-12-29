@@ -878,6 +878,10 @@ module Stream : sig
       The allocation does not keep the stream alive. A stream dropped after a launch is finalized,
       which synchronizes it and lets go of the launch's arguments, to be collected in turn.
 
+      A launch on any stream retains the allocation until that stream is synchronized. Other
+      operations do not. If one of them uses the allocation on another stream than its own,
+      synchronize that stream before dropping the allocation.
+
       If {!cuda_call_hook} raises after the allocation, the memory is freed immediately as by
       {!mem_free}, so also when the hook has destroyed the stream. If the driver refuses that free,
       a finalizer retries it.
@@ -1066,6 +1070,9 @@ module Stream : sig
       synchronization alone is ignored, unless a deferred {!mem_free} depended on it. Exceptions
       from {!cuda_call_hook} count even there. Each successfully destroyed event is marked released
       before its hook runs.
+
+      If the driver refuses the synchronization, work may outlive the stream, so the retained
+      arguments are kept for the rest of the process instead of released.
 
       Only the first call does anything, even if it raises. It is safe to race with the stream's
       finalizer, which suppresses all exceptions. Call {!destroy} directly to observe errors. For

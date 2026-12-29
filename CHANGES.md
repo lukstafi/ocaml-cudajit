@@ -9,7 +9,11 @@
   stream's launches, other streams' allocations included, are finalized only
   after its work is done. If the driver refuses to synchronize a stream being
   destroyed, neither `Stream.destroy` nor a finalizer frees its remaining
-  allocations, which the device may still be using (#66).
+  allocations or its launches' arguments, which the device may still be using (#66).
+
+- A `cuda_call_hook` can no longer make a stream let go of the arguments of
+  pending work, by raising on a successful launch, or by launching from the hook
+  of a synchronization or query (#66).
 
 - If `cuda_call_hook` raises after a constructor's driver call succeeds, the new
   resource is released before the exception reaches the caller. It used to leak
