@@ -838,9 +838,10 @@ let cases =
 let () =
   match Sys.argv with
   | [| _; name |] -> (
-      (* A mistake can also be a deadlock. *)
+      (* A mistake can also be a deadlock. The longest case takes 10 seconds alone, but the driver
+         makes one reset at a time, also those of other processes. *)
       let give_up () =
-        Thread.delay 100.;
+        Thread.delay 300.;
         prerr_endline "Timeout";
         Unix._exit 3
       in
