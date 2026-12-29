@@ -91,9 +91,9 @@ module Device : sig
       the primary context, and what graphs captured there refer to. The OCaml values of all these
       can still be cleaned up. Neither a finalizer nor an explicit call, such as
       {!Deviceptr.mem_free} or {!Stream.destroy}, then makes a driver call, so {!cuda_call_hook}
-      hears of none. The value counts as released, and lets go of what it retained for the device.
-      {!Stream.no_stream} stays usable: the reset itself lets go of what earlier launches on it
-      used, and releases its delimited events.
+      hears of none. The reset itself releases delimited events and lets go of what earlier launches
+      used, also those on {!Stream.no_stream}, which stays usable. A graph lets go of what it
+      captured when it is cleaned up.
 
       What the reset does not destroy is still released through the driver:
       - Memory from {!Stream.mem_alloc} belongs to no context, and stays allocated until it is
@@ -105,8 +105,8 @@ module Device : sig
       The rest is the caller's duty:
       - Do not use an older value in any other way. This is not checked, and can crash the process
         or reach newer memory at the same address.
-      - Do not call this while another thread or domain uses the device or can run finalizers of its
-        values. A clean-up that has already begun there can still reach the driver after the reset.
+      - Do not call this while another thread or domain uses such a value. Cleaning one up there is
+        safe: it waits for the outcome of a reset in progress.
       - The library only knows of its own resets, not of one that another library in the process
         makes, or causes by releasing the last reference to the context.
 

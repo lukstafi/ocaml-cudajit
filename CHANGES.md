@@ -7,8 +7,16 @@
   `Deviceptr.mem_free` does it. It could crash the process, or free newer memory
   that the driver had put at the same address. Memory from `Stream.mem_alloc`
   outlives a reset, and is still freed. What launches before the reset used is
-  released. The interface says what is still the caller's duty. The reset also reports `cu_device_primary_ctx_retain` and
-  `cu_device_primary_ctx_release` to `cuda_call_hook` (#70).
+  released. The interface says what is still the caller's duty. The reset also
+  reports `cu_device_primary_ctx_retain` and `cu_device_primary_ctx_release` to
+  `cuda_call_hook` (#70).
+
+- A constructor such as `Event.create` retains the context that its driver call
+  used. It could retain another one if a finalizer's `cuda_call_hook` made that
+  current meanwhile (#70).
+
+- `Stream.mem_free` no longer waits forever if a finalizer's `cuda_call_hook`
+  destroys the same stream meanwhile (#70).
 
 - An unreleased `Delimited_event` on `Stream.no_stream` retains its context. When
   the last reference to a primary context was released before the event, which

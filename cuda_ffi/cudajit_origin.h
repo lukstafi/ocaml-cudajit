@@ -1,0 +1,307 @@
+/* Which driver objects a reset of a primary context has destroyed.
+
+   A context keeps its address over a reset, and the driver reuses the addresses
+   of what it held, so an address alone does not tell an old value from a new
+   one. An origin does: the context that was current when the driver made the
+   object, and how many resets the process had made by then.
+
+   This is in C because it has to be one step with the driver call. In OCaml a
+   finalizer can run between any two calls, even without an allocation, and the
+   user's hook can make another context current there, or reset one.
+
+   The *_in functions write the origin of what they make, or of the check they
+   do. The *_of functions clean up something of the given origin. They return
+   CUDAJIT_ENDED, without a driver call, once a reset has destroyed it. */
+
+#ifndef CUDAJIT_ORIGIN_H
+#define CUDAJIT_ORIGIN_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+/* A clean-up holds this lock shared, and a reset holds it exclusively. So a
+   clean-up in another thread waits for the outcome of a reset in progress. No
+   OCaml code runs with the lock held, and the reset itself waits for the work
+   that a clean-up can be waiting for. */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+typedef SRWLOCK cudajit_lock;
+#define CUDAJIT_LOCK_INIT SRWLOCK_INIT
+#define cudajit_share(lock) AcquireSRWLockShared(lock)
+#define cudajit_unshare(lock) ReleaseSRWLockShared(lock)
+#define cudajit_exclude(lock) AcquireSRWLockExclusive(lock)
+#define cudajit_unexclude(lock) ReleaseSRWLockExclusive(lock)
+#else
+#include <pthread.h>
+typedef pthread_rwlock_t cudajit_lock;
+#define CUDAJIT_LOCK_INIT PTHREAD_RWLOCK_INITIALIZER
+#define cudajit_share(lock) pthread_rwlock_rdlock(lock)
+#define cudajit_unshare(lock) pthread_rwlock_unlock(lock)
+#define cudajit_exclude(lock) pthread_rwlock_wrlock(lock)
+#define cudajit_unexclude(lock) pthread_rwlock_unlock(lock)
+#endif
+
+/* Not statuses of the driver. */
+#define CUDAJIT_ENDED ((CUresult)0x10000)
+#define CUDAJIT_CLOSED ((CUresult)0x10001)
+
+static cudajit_lock cudajit_resets_lock = CUDAJIT_LOCK_INIT;
+static uint64_t cudajit_resets = 0;
+
+/* The contexts that were reset. There is one primary context for each device,
+   so there are few, and none is removed. */
+typedef struct cudajit_reset {
+  uint64_t context;
+  uint64_t last; /* The number of the last reset, from 1. */
+  struct cudajit_reset *next;
+} cudajit_reset;
+static cudajit_reset *cudajit_reset_contexts = NULL;
+
+/* With the lock held. */
+static inline cudajit_reset *cudajit_find_reset(uint64_t context) {
+  cudajit_reset *reset = cudajit_reset_contexts;
+  while (reset != NULL && reset->context != context) reset = reset->next;
+  return reset;
+}
+
+/* With the lock held. */
+static inline int cudajit_is_ended(const uint64_t *origin) {
+  const cudajit_reset *reset = cudajit_find_reset(origin[0]);
+  return reset != NULL && origin[1] < reset->last;
+}
+
+static inline int cudajit_ended(const uint64_t *origin) {
+  int ended;
+  cudajit_share(&cudajit_resets_lock);
+  ended = cudajit_is_ended(origin);
+  cudajit_unshare(&cudajit_resets_lock);
+  return ended;
+}
+
+/* Before the driver call, and without holding the lock over it: loading a
+   module can take long. What is made while another thread resets the context
+   then counts as destroyed. */
+static inline void cudajit_read_origin(uint64_t *origin) {
+  CUcontext context = NULL;
+  if (cuCtxGetCurrent(&context) != CUDA_SUCCESS) context = NULL;
+  origin[0] = (uint64_t)(uintptr_t)context;
+  cudajit_share(&cudajit_resets_lock);
+  origin[1] = cudajit_resets;
+  cudajit_unshare(&cudajit_resets_lock);
+}
+
+/* Resets the primary context [context] of [dev]. */
+static inline CUresult cudajit_cuDevicePrimaryCtxReset(CUdevice dev, CUcontext context) {
+  const uint64_t address = (uint64_t)(uintptr_t)context;
+  cudajit_reset *fresh = (cudajit_reset *)malloc(sizeof *fresh);
+  cudajit_reset *reset;
+  CUresult status;
+  if (fresh == NULL) return CUDA_ERROR_OUT_OF_MEMORY;
+  cudajit_exclude(&cudajit_resets_lock);
+  status = cuDevicePrimaryCtxReset(dev);
+  if (status == CUDA_SUCCESS) {
+    reset = cudajit_find_reset(address);
+    if (reset == NULL) {
+      reset = fresh;
+      fresh = NULL;
+      reset->context = address;
+      reset->next = cudajit_reset_contexts;
+      cudajit_reset_contexts = reset;
+    }
+    reset->last = ++cudajit_resets;
+  }
+  cudajit_unexclude(&cudajit_resets_lock);
+  free(fresh);
+  return status;
+}
+
+/* What is made. */
+
+static inline CUresult cudajit_cuMemAlloc_in(CUdeviceptr *ptr, size_t size, uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuMemAlloc(ptr, size);
+}
+
+static inline CUresult cudajit_cuMemAllocAsync_in(CUdeviceptr *ptr, size_t size, CUstream stream,
+                                                  uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuMemAllocAsync(ptr, size, stream);
+}
+
+static inline CUresult cudajit_cuModuleLoadDataEx_in(CUmodule *module, const void *image,
+                                                     unsigned int count, CUjit_option *options,
+                                                     void **values, uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuModuleLoadDataEx(module, image, count, options, values);
+}
+
+static inline CUresult cudajit_cuModuleGetGlobal_in(CUdeviceptr *ptr, size_t *size, CUmodule module,
+                                                    const char *name, uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuModuleGetGlobal(ptr, size, module, name);
+}
+
+static inline CUresult cudajit_cuStreamCreateWithPriority_in(CUstream *stream, unsigned int flags,
+                                                             int priority, uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuStreamCreateWithPriority(stream, flags, priority);
+}
+
+static inline CUresult cudajit_cuEventCreate_in(CUevent *event, unsigned int flags,
+                                                uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuEventCreate(event, flags);
+}
+
+static inline CUresult cudajit_cuStreamEndCapture_in(CUstream stream, CUgraph *graph,
+                                                     uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuStreamEndCapture(stream, graph);
+}
+
+static inline CUresult cudajit_cuGraphInstantiateWithFlags_in(CUgraphExec *exec, CUgraph graph,
+                                                              unsigned long long flags,
+                                                              uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuGraphInstantiateWithFlags(exec, graph, flags);
+}
+
+/* Launches and checks. */
+
+static inline CUresult cudajit_cuCtxSynchronize_in(uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuCtxSynchronize();
+}
+
+static inline CUresult cudajit_cuStreamSynchronize_in(CUstream stream, uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuStreamSynchronize(stream);
+}
+
+static inline CUresult cudajit_cuStreamQuery_in(CUstream stream, uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuStreamQuery(stream);
+}
+
+static inline CUresult cudajit_cuGraphLaunch_in(CUgraphExec exec, CUstream stream,
+                                                uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuGraphLaunch(exec, stream);
+}
+
+static inline CUresult cudajit_cuLaunchKernel_in(CUfunction f, unsigned int gx, unsigned int gy,
+                                                 unsigned int gz, unsigned int bx, unsigned int by,
+                                                 unsigned int bz, unsigned int shared,
+                                                 CUstream stream, void **params, void **extra,
+                                                 uint64_t *origin) {
+  cudajit_read_origin(origin);
+  return cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared, stream, params, extra);
+}
+
+/* Clean-ups. */
+
+#define CUDAJIT_CLEAN_UP(name, type, call)                                     \
+  static inline CUresult cudajit_##name##_of(type value, const uint64_t *origin) { \
+    CUresult status = CUDAJIT_ENDED;                                           \
+    cudajit_share(&cudajit_resets_lock);                                       \
+    if (!cudajit_is_ended(origin)) status = call(value);                       \
+    cudajit_unshare(&cudajit_resets_lock);                                     \
+    return status;                                                             \
+  }
+
+CUDAJIT_CLEAN_UP(cuModuleUnload, CUmodule, cuModuleUnload)
+CUDAJIT_CLEAN_UP(cuStreamSynchronize, CUstream, cuStreamSynchronize)
+CUDAJIT_CLEAN_UP(cuStreamDestroy, CUstream, cuStreamDestroy)
+CUDAJIT_CLEAN_UP(cuEventDestroy, CUevent, cuEventDestroy)
+CUDAJIT_CLEAN_UP(cuGraphDestroy, CUgraph, cuGraphDestroy)
+CUDAJIT_CLEAN_UP(cuGraphExecDestroy, CUgraphExec, cuGraphExecDestroy)
+
+/* cuMemFree needs no current context, but the driver refuses it while a context
+   is current that a reset has destroyed. A finalizer could not try again, so
+   this sets such contexts aside for the call. The stack can hold several. */
+static CUresult cudajit_free_beside_reset(CUdeviceptr ptr) {
+  CUcontext current = NULL;
+  CUresult status = cuMemFree(ptr);
+  if (status == CUDA_ERROR_CONTEXT_IS_DESTROYED && cuCtxGetCurrent(&current) == CUDA_SUCCESS &&
+      cudajit_find_reset((uint64_t)(uintptr_t)current) != NULL &&
+      cuCtxPopCurrent(&current) == CUDA_SUCCESS) {
+    status = cudajit_free_beside_reset(ptr);
+    (void)cuCtxPushCurrent(current);
+  }
+  return status;
+}
+CUDAJIT_CLEAN_UP(cuMemFree, CUdeviceptr, cudajit_free_beside_reset)
+
+/* Makes the context of [origin] current. */
+static inline CUresult cudajit_cuCtxPushCurrent_of(const uint64_t *origin) {
+  CUresult status = CUDAJIT_ENDED;
+  cudajit_share(&cudajit_resets_lock);
+  if (!cudajit_is_ended(origin)) status = cuCtxPushCurrent((CUcontext)(uintptr_t)origin[0]);
+  cudajit_unshare(&cudajit_resets_lock);
+  return status;
+}
+
+/* Writes the origin of what is made in the context of [stream], a stream of the
+   given origin. */
+static inline CUresult cudajit_cuStreamGetCtx_of(CUstream stream, const uint64_t *origin,
+                                                 uint64_t *context_origin) {
+  CUcontext context = NULL;
+  CUresult status = CUDAJIT_ENDED;
+  cudajit_share(&cudajit_resets_lock);
+  if (!cudajit_is_ended(origin)) status = cuStreamGetCtx(stream, &context);
+  context_origin[0] = (uint64_t)(uintptr_t)context;
+  context_origin[1] = cudajit_resets;
+  cudajit_unshare(&cudajit_resets_lock);
+  return status;
+}
+
+/* For a constructor that also records the event. */
+static inline CUresult cudajit_cuEventRecordWithFlags_of(CUevent event, CUstream stream,
+                                                         unsigned int flags,
+                                                         const uint64_t *origin) {
+  CUresult status = CUDAJIT_ENDED;
+  cudajit_share(&cudajit_resets_lock);
+  if (!cudajit_is_ended(origin)) status = cuEventRecordWithFlags(event, stream, flags);
+  cudajit_unshare(&cudajit_resets_lock);
+  return status;
+}
+
+/* Whether a stream still takes cuMemFreeAsync is the int [closed]. The test is
+   one step with the call, so no free can reach a stream that is being
+   destroyed. This lock is apart from the other since closing must not wait for
+   a clean-up that waits for the device. */
+static cudajit_lock cudajit_gates_lock = CUDAJIT_LOCK_INIT;
+
+static inline void cudajit_close_gate(int *closed) {
+  cudajit_exclude(&cudajit_gates_lock);
+  *closed = 1;
+  cudajit_unexclude(&cudajit_gates_lock);
+}
+
+/* CUDAJIT_ENDED here also stands for a reset that destroyed the stream only. */
+static inline CUresult cudajit_cuMemFreeAsync_of(CUdeviceptr ptr, const uint64_t *origin,
+                                                 CUstream stream, const uint64_t *stream_origin,
+                                                 const int *closed) {
+  CUresult status;
+  cudajit_share(&cudajit_gates_lock);
+  if (*closed) {
+    status = CUDAJIT_CLOSED;
+  } else {
+    cudajit_share(&cudajit_resets_lock);
+    status = cudajit_is_ended(origin) || cudajit_is_ended(stream_origin)
+                 ? CUDAJIT_ENDED
+                 : cuMemFreeAsync(ptr, stream);
+    cudajit_unshare(&cudajit_resets_lock);
+  }
+  cudajit_unshare(&cudajit_gates_lock);
+  return status;
+}
+
+#endif

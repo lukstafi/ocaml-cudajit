@@ -94,20 +94,19 @@ module Functions (F : Ctypes.FOREIGN) = struct
         @-> ptr (ptr void)
         @-> returning E.cu_result)
 
-  (* The [*_in] functions also write the context that was current for the call: see the ctypes
-     preamble in cuda_ffi/dune. *)
+  (* The [*_in] and [*_of] functions write and take origins: see cudajit_origin.h. *)
   let cu_launch_kernel_in =
     F.foreign "cudajit_cuLaunchKernel_in"
       F.(
         cu_function @-> uint @-> uint @-> uint @-> uint @-> uint @-> uint @-> uint @-> cu_stream
         @-> ptr (ptr void)
         @-> ptr (ptr void)
-        @-> ptr cu_context @-> returning E.cu_result)
+        @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_ctx_synchronize = F.foreign "cuCtxSynchronize" F.(void @-> returning E.cu_result)
 
   let cu_ctx_synchronize_in =
-    F.foreign "cudajit_cuCtxSynchronize_in" F.(ptr cu_context @-> returning E.cu_result)
+    F.foreign "cudajit_cuCtxSynchronize_in" F.(ptr uint64_t @-> returning E.cu_result)
 
   let cu_memcpy_D_to_H =
     F.foreign "cuMemcpyDtoH" F.(ptr void @-> cu_deviceptr @-> size_t @-> returning E.cu_result)
@@ -229,11 +228,11 @@ module Functions (F : Ctypes.FOREIGN) = struct
     F.foreign "cuStreamSynchronize" F.(cu_stream @-> returning E.cu_result)
 
   let cu_stream_query_in =
-    F.foreign "cudajit_cuStreamQuery_in" F.(cu_stream @-> ptr cu_context @-> returning E.cu_result)
+    F.foreign "cudajit_cuStreamQuery_in" F.(cu_stream @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_stream_synchronize_in =
     F.foreign "cudajit_cuStreamSynchronize_in"
-      F.(cu_stream @-> ptr cu_context @-> returning E.cu_result)
+      F.(cu_stream @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_event_create =
     F.foreign "cuEventCreate" F.(ptr cu_event @-> uint @-> returning E.cu_result)
@@ -275,7 +274,7 @@ module Functions (F : Ctypes.FOREIGN) = struct
 
   let cu_graph_launch_in =
     F.foreign "cudajit_cuGraphLaunch_in"
-      F.(cu_graph_exec @-> cu_stream @-> ptr cu_context @-> returning E.cu_result)
+      F.(cu_graph_exec @-> cu_stream @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_device_get_default_mem_pool =
     F.foreign "cuDeviceGetDefaultMemPool"
@@ -295,4 +294,89 @@ module Functions (F : Ctypes.FOREIGN) = struct
   let cu_device_get_graph_mem_attribute =
     F.foreign "cuDeviceGetGraphMemAttribute"
       F.(E.cu_device @-> E.cu_graph_mem_attribute @-> ptr void @-> returning E.cu_result)
+
+  let ended = F.foreign "cudajit_ended" F.(ptr uint64_t @-> returning int)
+
+  let cu_device_primary_ctx_reset_of =
+    F.foreign "cudajit_cuDevicePrimaryCtxReset"
+      F.(E.cu_device @-> cu_context @-> returning E.cu_result)
+
+  let cu_mem_alloc_in =
+    F.foreign "cudajit_cuMemAlloc_in"
+      F.(ptr cu_deviceptr @-> size_t @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_mem_alloc_async_in =
+    F.foreign "cudajit_cuMemAllocAsync_in"
+      F.(ptr cu_deviceptr @-> size_t @-> cu_stream @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_module_load_data_ex_in =
+    F.foreign "cudajit_cuModuleLoadDataEx_in"
+      F.(
+        ptr cu_module @-> ptr void @-> int @-> ptr E.cu_jit_option
+        @-> ptr (ptr void)
+        @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_module_get_global_in =
+    F.foreign "cudajit_cuModuleGetGlobal_in"
+      F.(
+        ptr cu_deviceptr @-> ptr size_t @-> cu_module @-> string @-> ptr uint64_t
+        @-> returning E.cu_result)
+
+  let cu_stream_create_with_priority_in =
+    F.foreign "cudajit_cuStreamCreateWithPriority_in"
+      F.(ptr cu_stream @-> uint @-> int @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_event_create_in =
+    F.foreign "cudajit_cuEventCreate_in"
+      F.(ptr cu_event @-> uint @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_stream_end_capture_in =
+    F.foreign "cudajit_cuStreamEndCapture_in"
+      F.(cu_stream @-> ptr cu_graph @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_graph_instantiate_with_flags_in =
+    F.foreign "cudajit_cuGraphInstantiateWithFlags_in"
+      F.(ptr cu_graph_exec @-> cu_graph @-> ullong @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_event_record_with_flags_of =
+    F.foreign "cudajit_cuEventRecordWithFlags_of"
+      F.(cu_event @-> cu_stream @-> uint @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_mem_free_of =
+    F.foreign "cudajit_cuMemFree_of" F.(cu_deviceptr @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_module_unload_of =
+    F.foreign "cudajit_cuModuleUnload_of" F.(cu_module @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_stream_destroy_of =
+    F.foreign "cudajit_cuStreamDestroy_of" F.(cu_stream @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_event_destroy_of =
+    F.foreign "cudajit_cuEventDestroy_of" F.(cu_event @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_graph_destroy_of =
+    F.foreign "cudajit_cuGraphDestroy_of" F.(cu_graph @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_graph_exec_destroy_of =
+    F.foreign "cudajit_cuGraphExecDestroy_of"
+      F.(cu_graph_exec @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_ctx_push_current_of =
+    F.foreign "cudajit_cuCtxPushCurrent_of" F.(ptr uint64_t @-> returning E.cu_result)
+
+  let cu_stream_get_ctx_of =
+    F.foreign "cudajit_cuStreamGetCtx_of"
+      F.(cu_stream @-> ptr uint64_t @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_stream_synchronize_of =
+    F.foreign "cudajit_cuStreamSynchronize_of"
+      F.(cu_stream @-> ptr uint64_t @-> returning E.cu_result)
+
+  let close_gate = F.foreign "cudajit_close_gate" F.(ptr int @-> returning void)
+
+  let cu_mem_free_async_of =
+    F.foreign "cudajit_cuMemFreeAsync_of"
+      F.(
+        cu_deviceptr @-> ptr uint64_t @-> cu_stream @-> ptr uint64_t @-> ptr int
+        @-> returning E.cu_result)
 end

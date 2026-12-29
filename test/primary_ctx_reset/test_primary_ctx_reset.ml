@@ -4,6 +4,9 @@ open Cuda
 
 let expect what condition = if not condition then failwith what
 
+(* For a case that could not make happen what it is about. *)
+exception Not_tested of string
+
 let collect () =
   Gc.full_major ();
   Gc.full_major ()
@@ -44,11 +47,12 @@ let reset_and_reuse () =
   reset ();
   use_primary ()
 
-let source = {|extern "C" __global__ void set_one(float *x) { *x = 1.0f; }|}
+let source =
+  {|extern "C" __global__ void set_one(float *x) { *x = 1.0f; }
+extern "C" __global__ void spin(volatile float *x, int n) { for (int i = 0; i < n; ++i) *x = i; }|}
 
-let compile () =
-  let ptx = Nvrtc.compile_to_ptx ~cu_src:source ~name:"set_one" ~options:[] ~with_debug:false in
-  Module.load_data_ex ptx []
+let ptx = lazy (Nvrtc.compile_to_ptx ~cu_src:source ~name:"kernels" ~options:[] ~with_debug:false)
+let compile () = Module.load_data_ex (Lazy.force ptx) []
 
 let launch module_ stream ptr =
   let kernel = Module.get_function module_ ~name:"set_one" in
@@ -77,6 +81,32 @@ let watch value =
   collected
 
 let memory () = (Deviceptr.mem_alloc ~size_in_bytes, Deviceptr.mem_free)
+
+(* Runs [f], and [action] at its [n]th allocation, as the hook of an unrelated finalizer could.
+   Returns whether [f] got that far, and its result. *)
+let at_allocation n action f =
+  let allocations = ref 0 in
+  let on_alloc _ =
+    incr allocations;
+    if !allocations = n then action ();
+    None
+  in
+  let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
+  (match ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker) with
+  | exception Failure _ -> raise (Not_tested "OCaml 5.0 to 5.2 lack Gc.Memprof")
+  | () -> ());
+  let result = Fun.protect ~finally:Gc.Memprof.stop f in
+  (!allocations >= n, result)
+
+(* Runs [test 1], [test 2] and so on, as long as they reach that allocation. *)
+let at_each_allocation test =
+  let rec loop n =
+    if test n then loop (n + 1)
+    else (
+      Printf.eprintf "%d allocations\n%!" n;
+      expect "too few allocations" (n > 5))
+  in
+  loop 1
 
 (* [make] returns a value and what to call on it. The value from before a reset is dropped, or
    passed to the call and dropped then: only the calls [expected] follow. *)
@@ -129,6 +159,11 @@ let stream_with_work () =
   ignore (Delimited_event.record stream);
   (stream, Stream.destroy)
 
+let stream_with_event () =
+  let stream = Stream.create () in
+  ignore (Delimited_event.record stream);
+  (stream, Stream.destroy)
+
 let stream_memory () =
   let stream = Stream.create () in
   (alloc_async stream, Stream.mem_free stream)
@@ -155,25 +190,25 @@ let reused_address ?(explicit = false) make () =
     let old, _ = Option.get !old in
     let rec search tries others =
       let ptr, _ = make () in
-      if Deviceptr.equal ptr old then Some ptr
-      else if tries = 0 then None
+      if Deviceptr.equal ptr old then ptr
+      else if tries = 0 then raise (Not_tested "the driver did not reuse the address")
       else search (tries - 1) (ptr :: others)
     in
     search 100 []
   in
-  (match same_address () with
-  | None -> prerr_endline "Not tested: the driver did not reuse the address"
-  | Some fresh ->
-      let[@inline never] clean_up () =
-        let old, free = Option.get !old in
-        if explicit then free old
-      in
-      clean_up ();
-      old := None;
-      collect ();
-      Deviceptr.memset_d8 fresh Unsigned.UChar.one ~length:size_in_bytes;
-      Context.synchronize ();
-      Deviceptr.mem_free fresh);
+  let fresh = same_address () in
+  let[@inline never] clean_up () =
+    let old, free = Option.get !old in
+    if explicit then free old;
+    watch old
+  in
+  let collected = clean_up () in
+  old := None;
+  collect ();
+  expect "the old memory was not finalized" !collected;
+  Deviceptr.memset_d8 fresh Unsigned.UChar.one ~length:size_in_bytes;
+  Context.synchronize ();
+  Deviceptr.mem_free fresh;
   ignore (Sys.opaque_identity (ctx, again))
 
 (* The reset ended the launch, and [no_stream] itself is never cleaned up. *)
@@ -192,6 +227,7 @@ let launch_on_no_stream () =
   expect "the reset did not let go of the launch's memory" !released;
   ignore (Sys.opaque_identity ctx)
 
+(* The program keeps what counts as released: the event, and the stream if that is destroyed. *)
 let stream_lets_go ?(explicit = false) () =
   let ctx = use_primary () in
   let live = Stream.get_total_live_streams () in
@@ -205,16 +241,35 @@ let stream_lets_go ?(explicit = false) () =
   let released, event = launch () in
   let again = reset_and_reuse () in
   expect_calls [ "cu_mem_free" ] (fun () ->
-      if explicit then Stream.destroy (Option.get !stream)
-      else (
-        (* Otherwise the event keeps its stream. *)
-        Delimited_event.synchronize event;
-        stream := None));
+      if explicit then Stream.destroy (Option.get !stream) else stream := None);
   expect "the stream did not let go of the launch's memory" !released;
   expect "the event is not released" (Delimited_event.is_released event);
   expect "the stream is counted as live" (Stream.get_total_live_streams () = live);
   expect_no_leak ();
-  ignore (Sys.opaque_identity (ctx, again, stream))
+  ignore (Sys.opaque_identity (ctx, again, stream, event))
+
+(* The graph and the executable graph each let go of what was captured. *)
+let graphs_let_go () =
+  let ctx = use_primary () in
+  let[@inline never] capture () =
+    let stream = Stream.create () in
+    let ptr = Stream.mem_alloc stream ~size_in_bytes in
+    let module_ = compile () in
+    Graph.begin_capture stream;
+    launch module_ stream ptr;
+    let graph = Graph.end_capture stream in
+    Stream.destroy stream;
+    (watch ptr, graph)
+  in
+  let released, graph = capture () in
+  let exec = Graph.instantiate graph in
+  let again = reset_and_reuse () in
+  expect_calls [] (fun () -> Graph.destroy graph);
+  expect "the executable graph does not retain the memory" (not !released);
+  expect_calls [ "cu_mem_free" ] (fun () -> Graph.exec_destroy exec);
+  expect "the graphs did not let go of the launch's memory" !released;
+  expect_no_leak ();
+  ignore (Sys.opaque_identity (ctx, again, graph, exec))
 
 (* What a stream uses stays with the process if the driver refuses to synchronize it. *)
 let undrained_stream () =
@@ -283,7 +338,6 @@ exception Hook
    [Stream.mem_alloc] is still there to be freed. *)
 let reset_in_constructor () =
   let kept = ref [ use_primary () ] in
-  let ptx = Nvrtc.compile_to_ptx ~cu_src:source ~name:"set_one" ~options:[] ~with_debug:false in
   let test ?(expected = []) ?(raising = Hook) call construct =
     let raised = ref false and calls = ref [] in
     let hook ~message ~status:_ =
@@ -320,13 +374,26 @@ let reset_in_constructor () =
   test "cu_mem_alloc_async" ~expected:[ "cu_mem_free" ]
     (on_stream (fun stream -> ignore (Stream.mem_alloc stream ~size_in_bytes)));
   test "cu_stream_create_with_priority" (fun () -> ignore (Stream.create ()));
-  test "cu_module_load_data_ex" (fun () -> ignore (Module.load_data_ex ptx []));
+  test "cu_module_load_data_ex" (fun () -> ignore (compile ()));
   test "cu_stream_end_capture" (captured ignore);
   test "cu_graph_instantiate_with_flags" (captured (fun graph -> ignore (Graph.instantiate graph)));
   ignore (Sys.opaque_identity !kept)
 
+(* The hook can return, too. *)
+let reset_while_recording () =
+  let ctx = use_primary () in
+  let again = ref None in
+  let hook ~message ~status:_ =
+    if message = "cu_event_record_with_flags" then again := Some (reset_and_reuse ())
+  in
+  let event = with_hook hook (fun () -> Delimited_event.record Stream.no_stream) in
+  expect "the event is not released" (Delimited_event.is_released event);
+  expect "no_stream has the event"
+    (Stream.total_unreleased_unfinished_delimited_events Stream.no_stream = (0, 0, 0));
+  ignore (Sys.opaque_identity (ctx, again))
+
 (* The free is left to [Stream.destroy], which then finds the context reset. *)
-let reset_in_destroy () =
+let reset_in_destroy call expected () =
   let ctx = use_primary () in
   let stream = Stream.create () in
   let ptr = Stream.mem_alloc stream ~size_in_bytes in
@@ -335,51 +402,241 @@ let reset_in_destroy () =
   let again = ref None and calls = ref [] in
   let hook ~message ~status:_ =
     if !again <> None then calls := message :: !calls
-    else if message = "cu_stream_synchronize" then (
-      Stream.mem_free stream ptr;
-      again := Some (reset_and_reuse ()))
+    else (
+      if message = "cu_stream_synchronize" then Stream.mem_free stream ptr;
+      if message = call then again := Some (reset_and_reuse ()))
   in
   with_hook hook (fun () -> Stream.destroy stream);
-  expect ("driver calls: " ^ String.concat "; " !calls) (!calls = [ "cu_mem_free" ]);
+  expect ("driver calls: " ^ String.concat "; " !calls) (!calls = expected);
   expect "the memory is not marked as freed" (Deviceptr.is_freed ptr);
   expect_no_leak ();
   ignore (Sys.opaque_identity (ctx, again))
 
-(* Another thread runs finalizers whenever the reset lets go of the runtime lock, so also while the
-   driver destroys the context. It has more events than it can finalize meanwhile. The driver
-   refuses to destroy one from then on, until the context is used again: then it crashes. *)
+(* What the clean-up of a value from before the reset, or from another context, does wrong: the
+   driver refuses it, or crashes. *)
+let expect_accepted calls =
+  let refused = List.filter (fun call -> String.contains call ' ') calls in
+  if refused <> [] then failwith (String.concat "; " refused)
+
+(* A finalizer's hook makes another context current, or resets this one, at each allocation of a
+   constructor. The value belongs to the context that the driver used, as it was then. [context_of]
+   asks the driver for that, if it can tell. *)
+let constructor_interrupted ?context_of make switch () =
+  let primary = use_primary () in
+  let created = Context.create [] (Lazy.force device) in
+  let kept = ref [ primary ] and cleaned = ref 0 and skipped = ref 0 in
+  ignore (Sys.opaque_identity (make ()));
+  collect ();
+  let make_at n ~first action =
+    Context.set_current first;
+    let reached, value = at_allocation n action make in
+    (reached, ref (Some value))
+  in
+  let in_created value =
+    Option.map (fun context_of -> context_of (Option.get !value) = created) context_of
+  in
+  let check (value, survives) =
+    let calls = calls_of (fun () -> value := None) in
+    expect_accepted calls;
+    incr (if calls = [] then skipped else cleaned);
+    Option.iter
+      (fun survives -> expect "cleaned up if and only if it survived" (survives = (calls <> [])))
+      survives
+  in
+  let values = ref [] in
+  let check_all () =
+    if switch <> `Reset then kept := [ reset_and_reuse () ];
+    List.iter check !values;
+    values := []
+  in
+  at_each_allocation (fun n ->
+      let switched first second =
+        let reached, value = make_at n ~first (fun () -> Context.set_current second) in
+        (reached, value, in_created value)
+      in
+      let reached, value, survives =
+        match switch with
+        | `To_primary -> switched created primary
+        | `To_created -> switched primary created
+        | `Reset ->
+            (* What a switch puts in the other context is made after the interruption. *)
+            let _, _, after = switched primary created in
+            let reached, value =
+              make_at n ~first:primary (fun () -> kept := [ reset_and_reuse () ])
+            in
+            (reached, value, if reached then after else Some true)
+      in
+      values := (value, survives) :: !values;
+      (* A reset takes long, and a stream much memory. *)
+      if switch = `Reset || n mod 16 = 0 then check_all ();
+      reached);
+  check_all ();
+  expect "the driver call was never on both sides" (!cleaned > 0 && !skipped > 0);
+  ignore (Sys.opaque_identity (primary, created, !kept))
+
+let interrupted =
+  let stream = constructor_interrupted ~context_of:Stream.get_context Stream.create in
+  [
+    ("Stream.create interrupted by a switch to the primary context", stream `To_primary);
+    ("Stream.create interrupted by a switch from the primary context", stream `To_created);
+    ("Stream.create interrupted by a reset", stream `Reset);
+    ( "Event.create interrupted by a switch to the primary context",
+      constructor_interrupted Event.create `To_primary );
+    ( "Deviceptr.mem_alloc interrupted by a switch to the primary context",
+      constructor_interrupted memory `To_primary );
+    ( "Module.load_data_ex interrupted by a switch to the primary context",
+      constructor_interrupted compile `To_primary );
+  ]
+
+(* A finalizer's hook resets the context at each allocation of a reset, and uses it again. The event
+   and the launch from between the two are of one origin: both survive, or neither. *)
+let reset_in_reset () =
+  let ctx = use_primary () in
+  let kept = ref [] and survived = ref 0 and ended = ref 0 in
+  at_each_allocation (fun n ->
+      let inner = ref None in
+      let[@inline never] nested () =
+        kept := [ reset_and_reuse () ];
+        let ptr = Deviceptr.mem_alloc ~size_in_bytes in
+        launch (compile ()) Stream.no_stream ptr;
+        inner := Some (Event.create (), Delimited_event.record Stream.no_stream, watch ptr)
+      in
+      let reached, () = at_allocation n nested reset in
+      kept := use_primary () :: !kept;
+      let[@inline never] check () =
+        match !inner with
+        | None -> ()
+        | Some (_, delimited, released) ->
+            collect ();
+            let is_ended = Delimited_event.is_released delimited in
+            incr (if is_ended then ended else survived);
+            expect "the launch and the event disagree" (!released = is_ended)
+      in
+      check ();
+      expect_accepted
+        (calls_of (fun () ->
+             inner := None;
+             Context.synchronize ()));
+      reached);
+  expect "the outer reset was never on both sides" (!survived > 0 && !ended > 0);
+  ignore (Sys.opaque_identity (ctx, !kept))
+
+(* A finalizer's hook resets the context once the driver has accepted a launch, before that is
+   recorded on [no_stream]. *)
+let reset_after_launch () =
+  let ctx = use_primary () in
+  let created = Context.create [] (Lazy.force device) in
+  let kept = ref [ ctx ] and tested = ref 0 in
+  let[@inline never] launch_at n action =
+    Context.set_current ctx;
+    let ptr = Deviceptr.mem_alloc ~size_in_bytes in
+    let kernel = Module.get_function (compile ()) ~name:"set_one" in
+    let released = watch ptr in
+    let run () =
+      Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 Stream.no_stream
+        [ Stream.Tensor ptr ]
+    in
+    match at_allocation n action run with
+    | reached, () -> Some (reached, released)
+    | exception Cuda_error _ -> None
+  in
+  at_each_allocation (fun n ->
+      (* In another context the driver refuses the kernel, so this tells whether the launch comes
+         first. A reset before it would destroy the kernel. *)
+      match launch_at n (fun () -> Context.set_current created) with
+      | None -> true
+      | Some (false, _) -> false
+      | Some (true, _) -> (
+          match launch_at n (fun () -> kept := reset_and_reuse () :: !kept) with
+          | Some (true, released) ->
+              collect ();
+              expect "the launch's memory is still retained" !released;
+              incr tested;
+              true
+          | _ -> failwith "the launch took another course"));
+  expect "never after the launch" (!tested > 0);
+  ignore (Sys.opaque_identity (created, !kept))
+
+(* A finalizer's hook resets the context at each allocation of a clean-up. *)
+let clean_up_interrupted make () =
+  let kept = ref [ use_primary () ] in
+  at_each_allocation (fun n ->
+      let reached = ref false in
+      let calls =
+        calls_of (fun () ->
+            let value, clean_up = make () in
+            let action () = kept := reset_and_reuse () :: !kept in
+            reached := fst (at_allocation n action (fun () -> clean_up value)))
+      in
+      expect_accepted calls;
+      expect_no_leak ();
+      !reached);
+  ignore (Sys.opaque_identity !kept)
+
+(* A finalizer's hook destroys the stream at each allocation of a free on it. *)
+let destroy_in_free () =
+  let ctx = use_primary () in
+  at_each_allocation (fun n ->
+      let stream = Stream.create () in
+      let ptr = Stream.mem_alloc stream ~size_in_bytes in
+      let action () = Stream.destroy stream in
+      let reached, () = at_allocation n action (fun () -> Stream.mem_free stream ptr) in
+      expect "the memory is not marked as freed" (Deviceptr.is_freed ptr);
+      Stream.destroy stream;
+      reached);
+  expect_no_leak ();
+  ignore (Sys.opaque_identity ctx)
+
+(* The driver's reset waits for a running kernel. Finalizers that start meanwhile, in another
+   thread, wait for the outcome of the reset: the kernel may still use what they would free. *)
 let finalizers_during_reset () =
   let ctx = use_primary () in
-  let events = ref (List.init 20_000 (fun _ -> fst (event ()))) in
-  let resetting = ref false and finished = ref false and during = ref 0 in
-  let rec finalize_events () =
-    match !events with
-    | _ :: rest when not !finished ->
-        events := rest;
-        Gc.full_major ();
-        if !resetting then incr during;
-        Thread.yield ();
-        finalize_events ()
-    | _ -> ()
+  let kernel = Module.get_function (compile ()) ~name:"spin" in
+  let stream = Stream.create () in
+  let kept = ref (Some (event (), Stream.mem_alloc stream ~size_in_bytes)) in
+  let[@inline never] launch n =
+    Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
+      [ Stream.Tensor (Deviceptr.mem_alloc ~size_in_bytes); Stream.Int n ]
   in
-  let thread = Thread.create finalize_events () in
-  Thread.delay 0.05;
-  let refused = ref false in
-  let hook ~message ~status =
-    if message = "cu_event_destroy" && not (is_success status) then refused := true
+  let time () = Unix.gettimeofday () in
+  let seconds n =
+    let start = time () in
+    launch n;
+    Stream.synchronize stream;
+    time () -. start
   in
-  with_hook hook (fun () ->
-      resetting := true;
-      reset ();
-      finished := true;
-      Thread.join thread);
-  expect "a finalizer called the driver after the context was destroyed" (not !refused);
-  expect "no finalizer ran during the reset" (!during > 0);
-  expect "too few events" (!events <> []);
+  let n = 10_000_000 in
+  ignore (seconds n);
+  let n = int_of_float (float_of_int n /. seconds n) in
+  let started = ref nan and freed = ref nan and calls = ref [] in
+  let finalize_all () =
+    Thread.delay 0.3;
+    kept := None;
+    started := time ();
+    collect ()
+  in
+  let hook ~message ~status:_ =
+    if message = "cu_event_destroy" || message = "cu_mem_free" || message = "cu_mem_free_async" then (
+      freed := time ();
+      calls := message :: !calls)
+  in
+  launch n;
+  let thread = Thread.create finalize_all () in
+  let start = time () in
+  let finish =
+    with_hook hook (fun () ->
+        reset ();
+        let finish = time () in
+        Thread.join thread;
+        finish)
+  in
+  if not (start < !started && !started +. 0.2 < finish) then
+    raise (Not_tested "the finalizers did not start during the reset");
+  expect ("driver calls: " ^ String.concat "; " !calls) (!calls = [ "cu_mem_free" ]);
+  expect "the memory was freed while the kernel was running" (!freed > !started +. 0.2);
   let again = use_primary () in
-  events := [];
   collect ();
-  ignore (Sys.opaque_identity (ctx, again))
+  ignore (Sys.opaque_identity (ctx, again, stream))
 
 let captured_nothing () =
   let stream = Stream.create () in
@@ -447,25 +704,63 @@ let cases =
     ("a finalized stream lets go", fun () -> stream_lets_go ());
     ("a destroyed stream lets go", stream_lets_go ~explicit:true);
     ("a stream that was not synchronized lets go", undrained_stream);
+    ("destroyed graphs let go", graphs_let_go);
     ("memory finalized before the context is used again", memory_without_context);
     ("no_stream after an event", event_on_no_stream);
     ("no_stream after the last release of the context", last_release);
     ("reset in a constructor's hook", reset_in_constructor);
-    ("reset in the hook of Stream.destroy", reset_in_destroy);
+    ("reset in a recording hook that returns", reset_while_recording);
+    ( "reset in the synchronization hook of Stream.destroy",
+      reset_in_destroy "cu_stream_synchronize" [ "cu_mem_free" ] );
+    ("reset in the context hook of Stream.destroy", reset_in_destroy "cu_stream_get_ctx" []);
+    ("reset in a reset", reset_in_reset);
+    ("reset after a launch", reset_after_launch);
+    ("reset in Stream.destroy", clean_up_interrupted stream_with_event);
+    ("reset in Stream.mem_free", clean_up_interrupted default_stream_memory);
+    ("Stream.destroy in Stream.mem_free", destroy_in_free);
     ("finalizers during the reset", finalizers_during_reset);
     ("values of a created context", created_context);
   ]
+  @ interrupted
 
 let () =
   match Sys.argv with
-  | [| _; name |] ->
-      init ();
-      (List.assoc name cases) ()
-  | _ ->
-      let passes (name, _) =
-        let status = Sys.command (Filename.quote_command Sys.executable_name [ name ]) in
-        if status = 0 then Printf.printf "%s: PASS\n%!" name
-        else Printf.eprintf "%s: FAIL, exit status %d\n%!" name status;
-        status = 0
+  | [| _; name |] -> (
+      (* A mistake can also be a deadlock. *)
+      let give_up () =
+        Thread.delay 100.;
+        prerr_endline "Timeout";
+        Unix._exit 3
       in
-      if List.mem false (List.map passes cases) then exit 1
+      ignore (Thread.create give_up ());
+      init ();
+      try (List.assoc name cases) ()
+      with Not_tested why ->
+        prerr_endline ("Not tested: " ^ why);
+        exit 4)
+  | _ ->
+      let run (name, _) = Sys.command (Filename.quote_command Sys.executable_name [ name ]) in
+      (* The cases mostly wait for the driver. *)
+      let statuses = Array.make (List.length cases) 0 and next = Atomic.make 0 in
+      let rec work () =
+        (* The longest cases are the last ones. *)
+        let i = Array.length statuses - 1 - Atomic.fetch_and_add next 1 in
+        if i >= 0 then (
+          let start = Unix.gettimeofday () in
+          statuses.(i) <- run (List.nth cases i);
+          Printf.eprintf "%.1f s, exit status %d: %s\n%!"
+            (Unix.gettimeofday () -. start)
+            statuses.(i)
+            (fst (List.nth cases i));
+          work ())
+      in
+      List.iter Thread.join (List.init 4 (fun _ -> Thread.create work ()));
+      List.iteri
+        (fun i (name, _) ->
+          match statuses.(i) with
+          | 0 -> Printf.printf "%s: PASS\n" name
+          | 4 -> Printf.printf "%s: NOT TESTED\n" name
+          | status -> Printf.printf "%s: FAIL, exit status %d\n" name status)
+        cases;
+      let failed = Array.exists (fun status -> status <> 0 && status <> 4) statuses in
+      if failed then exit 1 else if Array.mem 4 statuses then exit 4

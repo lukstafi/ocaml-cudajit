@@ -22,10 +22,24 @@ a launch on no_stream lets go: PASS
 a finalized stream lets go: PASS
 a destroyed stream lets go: PASS
 a stream that was not synchronized lets go: PASS
+destroyed graphs let go: PASS
 memory finalized before the context is used again: PASS
 no_stream after an event: PASS
 no_stream after the last release of the context: PASS
 reset in a constructor's hook: PASS
-reset in the hook of Stream.destroy: PASS
+reset in a recording hook that returns: PASS
+reset in the synchronization hook of Stream.destroy: PASS
+reset in the context hook of Stream.destroy: PASS
+reset in a reset: PASS
+reset after a launch: PASS
+reset in Stream.destroy: PASS
+reset in Stream.mem_free: PASS
+Stream.destroy in Stream.mem_free: PASS
 finalizers during the reset: PASS
 values of a created context: PASS
+Stream.create interrupted by a switch to the primary context: PASS
+Stream.create interrupted by a switch from the primary context: PASS
+Stream.create interrupted by a reset: PASS
+Event.create interrupted by a switch to the primary context: PASS
+Deviceptr.mem_alloc interrupted by a switch to the primary context: PASS
+Module.load_data_ex interrupted by a switch to the primary context: PASS
