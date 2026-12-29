@@ -281,17 +281,17 @@ let graphs_let_go () =
   ignore (Sys.opaque_identity (ctx, again, graph, exec))
 
 (* What a stream uses stays with the process if the driver refuses to synchronize it. *)
+let[@inline never] undrained_launch () =
+  let stream = Stream.create () in
+  let ptr = Stream.mem_alloc stream ~size_in_bytes in
+  launch (compile ()) stream ptr;
+  Graph.begin_capture stream;
+  Stream.destroy stream;
+  watch ptr
+
 let undrained_stream () =
   let ctx = use_primary () in
-  let[@inline never] launch () =
-    let stream = Stream.create () in
-    let ptr = Stream.mem_alloc stream ~size_in_bytes in
-    launch (compile ()) stream ptr;
-    Graph.begin_capture stream;
-    Stream.destroy stream;
-    watch ptr
-  in
-  let released = launch () in
+  let released = undrained_launch () in
   collect ();
   expect "the stream was synchronized" (not !released);
   let again = reset_and_reuse () in
@@ -534,15 +534,31 @@ let exception_in_release release () =
       reached);
   ignore (Sys.opaque_identity (context, below, caller))
 
-(* Another finalizer raises at each allocation of a reset. The last wrapper of the context then
-   still releases it, so the reset has given back its own reference. *)
+(* Another finalizer raises at each allocation of a reset. If the driver has made the reset, what
+   the launch used is let go of. And the last wrapper of the context still releases it, so the reset
+   has given back its own reference. *)
 let exception_in_reset () =
+  let ended = ref 0 in
   at_each_allocation (fun n ->
       let[@inline never] interrupted () =
-        ignore (Sys.opaque_identity (use_primary ()));
-        match at_allocation n (fun () -> raise Exit) reset with
-        | reached, () -> reached
-        | exception Exit -> true
+        let ctx = use_primary () in
+        let released = undrained_launch () in
+        let stream = Stream.create () in
+        let witness = Delimited_event.record stream in
+        collect ();
+        expect "the stream was synchronized" (not !released);
+        let reached =
+          match at_allocation n (fun () -> raise Exit) reset with
+          | reached, () -> reached
+          | exception Exit -> true
+        in
+        if Delimited_event.is_released witness then (
+          if reached then incr ended;
+          collect ();
+          expect "the reset did not let go of the launch's memory" !released)
+        else reset ();
+        ignore (Sys.opaque_identity (ctx, stream));
+        reached
       in
       let reached = interrupted () in
       let[@inline never] use_again () = ignore (Sys.opaque_identity (use_primary ())) in
@@ -551,7 +567,46 @@ let exception_in_reset () =
       (match Context.synchronize () with
       | () -> failwith "the context is still retained"
       | exception Cuda_error _ -> ());
-      reached)
+      reached);
+  expect "never after the driver's reset" (!ended > 0)
+
+(* The hook of [Event.create] retains the context once more, and another finalizer raises at each
+   allocation of that. The event still retains the context. This goes from the last allocation to
+   the first: an exception just after the driver's retain loses that reference, which would then
+   keep the context in all that follows. *)
+let exception_in_get_primary () =
+  let create_event n action =
+    let reached = ref None in
+    let retain () = ignore (Sys.opaque_identity (Context.get_primary (Lazy.force device))) in
+    let hook ~message ~status:_ =
+      if message = "cu_event_create" && !reached = None then
+        reached :=
+          Some
+            (match at_allocation n action retain with
+            | reached, () -> reached
+            | exception Exit -> true)
+    in
+    let[@inline never] make () =
+      let ctx = use_primary () in
+      let event = with_hook hook Event.create in
+      ignore (Sys.opaque_identity ctx);
+      event
+    in
+    let event = ref (Some (make ())) in
+    collect ();
+    (* The driver refuses this once the last reference to the context is gone. *)
+    Context.synchronize ();
+    expect_accepted (calls_of (fun () -> event := None));
+    Option.get !reached
+  in
+  let last = ref 0 in
+  at_each_allocation (fun n ->
+      let reached = create_event n ignore in
+      if reached then last := n;
+      reached);
+  for n = !last downto 1 do
+    ignore (create_event n (fun () -> raise Exit))
+  done
 
 (* A finalizer's hook makes a context, and makes it current, at each allocation of [Stream.create].
    The program drops it at once, and there is a collection at each later allocation. The stream
@@ -982,6 +1037,7 @@ let cases =
     ("exception in Stream.synchronize", exception_in_release Stream.synchronize);
     ("exception in Stream.destroy", exception_in_release Stream.destroy);
     ("exception in a reset", exception_in_reset);
+    ("exception in Context.get_primary", exception_in_get_primary);
     ( "Stream.create in a context created meanwhile",
       context_made_in_constructor (fun () -> Context.create [] (Lazy.force device)) );
     ( "Stream.create in a primary context retained meanwhile",

@@ -15,6 +15,9 @@
   used. It could retain another one, or none, if a finalizer's `cuda_call_hook`
   made that current meanwhile (#70).
 
+- The interface says what an exception from outside, such as one of a finalizer or
+  of a signal handler, can do if it interrupts a call of the library (#70).
+
 - `Stream.create` no longer leaves the live stream count one too low if another
   finalizer raises just before it returns (#70).
 

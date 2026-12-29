@@ -297,9 +297,8 @@ module Functions (F : Ctypes.FOREIGN) = struct
 
   let ended = F.foreign "cudajit_ended" F.(ptr uint64_t @-> returning int)
 
-  let cu_device_primary_ctx_reset_of =
-    F.foreign "cudajit_cuDevicePrimaryCtxReset"
-      F.(E.cu_device @-> cu_context @-> returning E.cu_result)
+  let reset_primary_ctx =
+    F.foreign "cudajit_reset_primary_ctx" F.(E.cu_device @-> ptr E.cu_result @-> returning void)
 
   let cu_mem_alloc_in =
     F.foreign "cudajit_cuMemAlloc_in"

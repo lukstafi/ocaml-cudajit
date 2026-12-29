@@ -3,7 +3,14 @@
     Finalizers suppress all exceptions, including those from {!cuda_call_hook}, because they would
     otherwise surface at an unrelated allocation. This includes [Sys.Break], so an interrupt
     delivered during finalization can be lost. Where an explicit cleanup function is available, call
-    it directly to learn of failures. *)
+    it directly to learn of failures.
+
+    Do not let an exception from outside interrupt a call of this library. A finalizer of the
+    program can raise one at any allocation, and so can a signal handler: that of [Sys.catch_break]
+    for Ctrl-C, or one that implements a timeout. It can come between a driver call and the note
+    that the call was made. What the library was making or releasing can then leak, or be released
+    twice, which can crash the process. An exception from {!cuda_call_hook} does no such harm: the
+    library expects it. *)
 
 type result
 (** See
@@ -40,8 +47,11 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     of a stream, and the binding's own free of memory allocated on {!Stream.no_stream}, each need a
     particular context. They push it, release and pop it before the hook hears of these calls, in
     that order, with the caller's context current again. An exception from one of these reports does
-    not stop the others. The finalizer of an unrelated value can still run between the calls. If its
-    hook leaves another context current, the release or the pop applies to that one. *)
+    not stop the others. If {!Device.primary_ctx_reset} has destroyed that context, the memory is
+    freed by [cuMemFree] instead. That too is done before the hook hears of any of these calls, and
+    is the last one it hears of. The finalizer of an unrelated value can still run between the
+    calls. If its hook leaves another context current, the release or the pop applies to that one.
+*)
 
 val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See

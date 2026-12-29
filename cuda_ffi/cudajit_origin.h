@@ -125,6 +125,18 @@ static inline CUresult cudajit_cuDevicePrimaryCtxReset(CUdevice dev, CUcontext c
   return status;
 }
 
+/* Only the retain names the primary context, which another library can have made
+   current. All three calls are one step, so that nothing can come between the
+   retain and the release. For the same reason this writes the statuses: a
+   returned one would be allocated before the caller can act on the reset. */
+static inline void cudajit_reset_primary_ctx(CUdevice dev, CUresult *statuses) {
+  CUcontext context = NULL;
+  statuses[0] = cuDevicePrimaryCtxRetain(&context, dev);
+  if (statuses[0] != CUDA_SUCCESS) return;
+  statuses[1] = cudajit_cuDevicePrimaryCtxReset(dev, context);
+  statuses[2] = cuDevicePrimaryCtxRelease(dev);
+}
+
 /* What is made. */
 
 static inline CUresult cudajit_cuMemAlloc_in(CUdeviceptr *ptr, size_t size, uint64_t *origin) {
