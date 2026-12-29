@@ -790,6 +790,33 @@ let destroy_in_free () =
   expect_no_leak ();
   ignore (Sys.opaque_identity ctx)
 
+(* A finalizer's hook destroys the stream at each allocation of an allocation on it. The driver must
+   not get the handle after that. *)
+let destroy_in_alloc () =
+  let ctx = use_primary () in
+  let refused = ref 0 and made = ref 0 in
+  at_each_allocation (fun n ->
+      let stream = Stream.create () in
+      let action () = Stream.destroy stream in
+      let make () = Stream.mem_alloc stream ~size_in_bytes in
+      let reached =
+        match at_allocation n action make with
+        | reached, ptr ->
+            if reached then incr made;
+            Stream.mem_free stream ptr;
+            reached
+        | exception Use_after_free _ ->
+            incr refused;
+            true
+      in
+      Stream.destroy stream;
+      (* The entry of a lookup that did not finish would add allocations to the next. *)
+      collect ();
+      reached);
+  expect "never both before and after the driver call" (!refused > 0 && !made > 0);
+  expect_no_leak ();
+  ignore (Sys.opaque_identity ctx)
+
 (* A finalizer frees a stream's memory at each allocation of the stream's destruction, which finds
    the context reset. *)
 let free_in_destroy () =
@@ -1061,6 +1088,7 @@ let cases =
     ( "reset in Graph.exec_destroy",
       lets_go_interrupted "cu_graph_exec_destroy" Graph.exec_destroy watched_exec );
     ("Stream.destroy in Stream.mem_free", destroy_in_free);
+    ("Stream.destroy in Stream.mem_alloc", destroy_in_alloc);
     ("Stream.mem_free in Stream.destroy after a reset", free_in_destroy);
     ("Delimited_event.record in Stream.synchronize", record_in_synchronize);
     ("finalizers during the reset", finalizers_during_reset);

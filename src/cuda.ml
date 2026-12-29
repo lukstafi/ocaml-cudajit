@@ -1427,7 +1427,11 @@ let keep_alive value = ignore (Sys.opaque_identity value)
 (* Makes a driver call on the raw handle of a stream that has not been destroyed: passing a
    destroyed handle to the driver is undefined behavior (the handle value may have been reused for a
    new stream). The stream stays reachable until the call returns, so its finalizer cannot destroy
-   the handle on the caller's last use. A live allocation of the stream does not prevent that. *)
+   the handle on the caller's last use. A live allocation of the stream does not prevent that.
+
+   Convert the arguments of the driver call before this: at an allocation of [call], a finalizer's
+   hook can destroy the stream that has just been checked. Boundary: [Stream.launch_kernel] and
+   [Stream.attach_mem] still convert theirs in [call]. *)
 let with_live_stream ~func stream call =
   check_freed ~func [ ("stream", stream.destroyed) ];
   let status = call stream.stream in
@@ -2708,9 +2712,10 @@ module Stream = struct
         in
         (free, free, fun () -> find_context lookup)
     in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     let status =
       with_live_stream ~func:"Stream.mem_alloc" stream (fun handle ->
-          Cuda.cu_mem_alloc_async_in deviceptr (Unsigned.Size_t.of_int size_in_bytes) handle origin)
+          Cuda.cu_mem_alloc_async_in deviceptr size handle origin)
     in
     let own () =
       let keep_ctx_alive = find_context () in
@@ -2955,9 +2960,11 @@ module Stream = struct
   let get_context stream =
     check_freed ~func:"Stream.get_context" [ ("stream", stream.destroyed) ];
     let ctx = Ctypes.allocate_n cu_context ~count:1 in
-    check "cu_stream_get_ctx" @@ Cuda.cu_stream_get_ctx stream.stream ctx;
+    let status = Cuda.cu_stream_get_ctx stream.stream ctx in
+    let context = Ctypes.( !@ ) ctx in
+    check "cu_stream_get_ctx" status;
     keep_alive stream;
-    Ctypes.( !@ ) ctx
+    context
 
   let get_id stream =
     let open Ctypes in
@@ -3191,9 +3198,9 @@ module Delimited_event = struct
 
   let record ?blocking_sync ?interprocess ?(external_ = false) stream =
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
-    let flags = Event.uint_of_cu_event_record_flags ~external_ in
     Event.create_event ?blocking_sync ~enable_timing:false ?interprocess
       (fun event origin keep_ctx_alive ->
+        let flags = Event.uint_of_cu_event_record_flags ~external_ in
         let recorded =
           with_live_stream ~func:"Event.record" stream (fun handle ->
               Cuda.cu_event_record_with_flags_of event handle flags origin)
