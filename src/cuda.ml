@@ -1633,8 +1633,12 @@ let live_contexts : cu_context registry = Atomic.make []
    list alive, so an exception that ends it leaves nothing to clean up. *)
 let lookups : cu_context list Atomic.t registry = Atomic.make []
 
-(* Only once the finalizer of the wrapper is attached. A constructor that finds the wrapper relies
-   on that to release the context, and not before what it made. *)
+(* [Context.get_primary] calls this only once the finalizer is attached. Its wrappers share one
+   address, so one whose reference was given back after an exception would be found instead of one
+   that still retains the context.
+
+   [Context.create] calls it where an exception still destroys the context, since the driver has
+   made that current. No other wrapper has its address. *)
 let register_context (ctx : cu_context) =
   let address = Ctypes.raw_address_of_ptr @@ Ctypes.to_voidp ctx in
   ignore (register live_contexts address ctx : cu_context Weak.t);
@@ -1746,20 +1750,17 @@ module Context = struct
     let open Unsigned.UInt in
     let flags = List.fold_left (fun flags flag -> Infix.(flags lor uint_of_flag flag)) zero flags in
     let status = Cuda.cu_ctx_create ctx flags device in
-    let ctx =
-      own_created "cu_ctx_create" status
-        ~release:(fun () -> destroy !@ctx)
-        (fun () ->
-          let ctx = !@ctx in
-          (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. *)
-          let addr = raw_address_of_ptr @@ to_voidp ctx in
-          Stdlib.Gc.finalise_last
-            (finalize (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
-            ctx;
-          ctx)
-    in
-    register_context ctx;
-    ctx
+    own_created "cu_ctx_create" status
+      ~release:(fun () -> destroy !@ctx)
+      (fun () ->
+        let ctx = !@ctx in
+        register_context ctx;
+        (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. *)
+        let addr = raw_address_of_ptr @@ to_voidp ctx in
+        Stdlib.Gc.finalise_last
+          (finalize (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
+          ctx;
+        ctx)
 
   let get_flags () : flags =
     let open Ctypes in

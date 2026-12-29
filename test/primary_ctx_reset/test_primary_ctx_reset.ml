@@ -43,6 +43,10 @@ let use_primary () =
   Context.set_current ctx;
   ctx
 
+(* Pops the whole stack of contexts, and returns it. *)
+let rec unwind () =
+  match Context.pop_current () with ctx -> ctx :: unwind () | exception Cuda_error _ -> []
+
 let reset () = Device.primary_ctx_reset (Lazy.force device)
 
 (* The context has to be retained again before use, and has the same address. *)
@@ -513,9 +517,6 @@ let exception_in_release release () =
   let context = make () in
   let below = make () in
   let caller = make () in
-  let rec unwind () =
-    match Context.pop_current () with ctx -> ctx :: unwind () | exception Cuda_error _ -> []
-  in
   ignore (unwind ());
   at_each_allocation (fun n ->
       Context.push_current context;
@@ -608,6 +609,32 @@ let exception_in_get_primary () =
   for n = !last downto 1 do
     ignore (create_event n (fun () -> raise Exit))
   done
+
+(* Another finalizer raises at each allocation of [Context.create], once the hook has heard of the
+   new context. That must not stay current: nothing retains it, so a collection would destroy it
+   under what is made in it. An exception before the hook can still leave it current. *)
+let exception_in_context_create () =
+  let caller = Context.create [] (Lazy.force device) in
+  let interrupted = ref 0 in
+  at_each_allocation (fun n ->
+      let heard = ref false in
+      let hook ~message ~status:_ = if message = "cu_ctx_create" then heard := true in
+      let raise_exit () = if !heard then raise Exit in
+      let make () = Context.create [] (Lazy.force device) in
+      let[@inline never] create () =
+        match with_hook hook (fun () -> at_allocation n raise_exit make) with
+        | reached, ctx -> (reached, unwind () = [ ctx; caller ])
+        | exception Exit ->
+            incr interrupted;
+            (true, unwind () = [ caller ])
+      in
+      let reached, unchanged = create () in
+      expect "the stack of contexts changed" unchanged;
+      collect ();
+      Context.push_current caller;
+      reached);
+  expect "never interrupted" (!interrupted > 0);
+  ignore (Sys.opaque_identity caller)
 
 (* A finalizer's hook makes a context, and makes it current, at each allocation of [Stream.create].
    The program drops it at once, and there is a collection at each later allocation. The stream
@@ -1042,6 +1069,7 @@ let cases =
     ("exception in Stream.destroy", exception_in_release Stream.destroy);
     ("exception in a reset", exception_in_reset);
     ("exception in Context.get_primary", exception_in_get_primary);
+    ("exception in Context.create", exception_in_context_create);
     ( "Stream.create in a context created meanwhile",
       context_made_in_constructor (fun () -> Context.create [] (Lazy.force device)) );
     ( "Stream.create in a primary context retained meanwhile",
