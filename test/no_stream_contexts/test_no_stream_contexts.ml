@@ -1,5 +1,5 @@
 (* [Stream.no_stream] is the default stream of whichever context is current. What a launch on it
-   uses stays retained until a check in the context of that launch. *)
+   uses stays retained until a check in the context of that launch, or a reset of it. *)
 open Cuda
 
 (* Long enough to outlast the collections that follow a launch. *)
@@ -135,7 +135,6 @@ let () =
       let exec = Graph.instantiate graph in
       (switching_launch n (fun () -> Graph.launch exec Stream.no_stream), 2));
   if !launched = 0 then failwith "no graph launch succeeded";
-  (* Comes last: destroying one of the events or streams above after the reset is not safe. *)
   let ctx_released = ref false and idle_released = ref false in
   let[@inline never] launch_released kernel released =
     let ptr = Deviceptr.mem_alloc ~size_in_bytes:16 in
@@ -149,16 +148,16 @@ let () =
     if (!ctx_released, !idle_released) <> expected then failwith ("reset: wrong release " ^ step)
   in
   Device.primary_ctx_reset device;
-  expect "by the reset" (false, false);
+  expect "by the reset" (true, false);
   (* The reset leaves the context unusable until it is retained again. *)
   (match Context.synchronize () with
   | () -> failwith "reset: the context is still usable"
   | exception Cuda_error _ -> ());
-  expect "by a refused check" (false, false);
+  expect "by a refused check" (true, false);
   let again = Context.get_primary device in
   Context.set_current again;
   Context.synchronize ();
-  expect "by the check after it" (true, false);
+  expect "by a check after it" (true, false);
   in_context idle Context.synchronize;
   expect "by the other context's check" (true, true);
   print_endline "launches from before a reset of the primary context: PASS";

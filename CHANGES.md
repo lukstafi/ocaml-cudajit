@@ -2,6 +2,18 @@
 
 ### Fixed
 
+- After `Device.primary_ctx_reset`, cleaning up what the reset destroyed no
+  longer calls the driver, whether a finalizer or an explicit call such as
+  `Deviceptr.mem_free` does it. It could crash the process, or free newer memory
+  that the driver had put at the same address. Memory from `Stream.mem_alloc`
+  outlives a reset, and is still freed. What launches before the reset used is
+  released. The interface says what is still the caller's duty. The reset also reports `cu_device_primary_ctx_retain` and
+  `cu_device_primary_ctx_release` to `cuda_call_hook` (#70).
+
+- An unreleased `Delimited_event` on `Stream.no_stream` retains its context. When
+  the last reference to a primary context was released before the event, which
+  resets that context, releasing the event crashed (#70).
+
 - `Stream.synchronize`, `Stream.destroy` and the finalizer of a stream leave the
   caller's context current. When the stream belonged to another context and had an
   unreleased `Delimited_event`, that context stayed current afterwards. The

@@ -1,0 +1,31 @@
+event finalized: PASS
+memory finalized: PASS
+memory freed: PASS
+memory freed on a stream: PASS
+no_stream's memory finalized: PASS
+no_stream's memory freed: PASS
+a stream's memory finalized: PASS
+a stream's memory freed: PASS
+a destroyed stream's memory finalized: PASS
+a destroyed stream's memory freed: PASS
+module finalized: PASS
+graph finalized: PASS
+graph destroyed: PASS
+executable graph finalized: PASS
+executable graph destroyed: PASS
+stream finalized: PASS
+stream destroyed: PASS
+delimited event synchronized: PASS
+memory finalized after its address was reused: PASS
+memory freed after its address was reused: PASS
+a launch on no_stream lets go: PASS
+a finalized stream lets go: PASS
+a destroyed stream lets go: PASS
+a stream that was not synchronized lets go: PASS
+memory finalized before the context is used again: PASS
+no_stream after an event: PASS
+no_stream after the last release of the context: PASS
+reset in a constructor's hook: PASS
+reset in the hook of Stream.destroy: PASS
+finalizers during the reset: PASS
+values of a created context: PASS

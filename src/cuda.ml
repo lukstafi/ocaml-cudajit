@@ -174,6 +174,39 @@ let own_created message status ~release own =
     ignore (Sys.opaque_identity own : unit -> _);
     Printexc.raise_with_backtrace exn bt
 
+(* The time from one reset of a context to the next. [Device.primary_ctx_reset] destroys what the
+   primary context holds, but the context keeps its address, and the driver reuses those of the
+   memory. So each value records the epoch it was made in, read before the driver call that made it,
+   and is no longer the driver's to clean up once that epoch has ended. *)
+type epoch = { context : nativeint; ended : bool Atomic.t }
+
+(* For what no reset destroys. *)
+let endless = { context = Nativeint.zero; ended = Atomic.make false }
+
+(* The current epoch of each context that something was made in. *)
+let epochs : epoch list Atomic.t = Atomic.make []
+
+let rec epoch_of context =
+  let known = Atomic.get epochs in
+  match List.find_opt (fun epoch -> Nativeint.equal epoch.context context) known with
+  | Some epoch -> epoch
+  | None ->
+      let epoch = { context; ended = Atomic.make false } in
+      if Atomic.compare_and_set epochs known (epoch :: known) then epoch else epoch_of context
+
+(* The next value made in [context] starts a new epoch. *)
+let rec forget_epoch context =
+  let known = Atomic.get epochs in
+  let others = List.filter (fun epoch -> not (Nativeint.equal epoch.context context)) known in
+  if not (Atomic.compare_and_set epochs known others) then forget_epoch context
+
+(* Makes the driver call that cleans up a value of [epoch], unless that has ended. [call] must not
+   allocate before the driver call: a finalizer could run there, and its hook could reset the
+   context.
+
+   Boundary: another thread or domain can still reset it between the test and the driver call. *)
+let unless_ended epoch call = if Atomic.get epoch.ended then None else Some (call ())
+let clean_up epoch message call = Option.iter (check message) (unless_ended epoch call)
 let init ?(flags = 0) () = check "cu_init" @@ Cuda.cu_init flags
 
 let driver_get_version () =
@@ -191,9 +224,16 @@ type atomic_bool = bool Atomic.t
 
 let sexp_of_atomic_bool flag = sexp_of_bool @@ Atomic.get flag
 
-type deviceptr = Deviceptr of { ptr : memptr; freed : atomic_bool }
+type deviceptr =
+  | Deviceptr of {
+      ptr : memptr;
+      freed : atomic_bool;
+      epoch : epoch;
+          (* [endless] for memory from [Stream.mem_alloc]. CUDA documents that it belongs to no
+             context, and driver 620.70 indeed keeps it allocated over a reset. *)
+    }
 
-let sexp_of_deviceptr (Deviceptr { ptr; freed }) =
+let sexp_of_deviceptr (Deviceptr { ptr; freed; _ }) =
   Sexplib0.Sexp.List
     [
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "ptr"; sexp_of_memptr ptr ];
@@ -202,6 +242,10 @@ let sexp_of_deviceptr (Deviceptr { ptr; freed }) =
 
 (* TODO: check if cuda detects use-after-free, if not consider adding *_safe function variants that
    check the [freed] field. *)
+
+(* Lets go of what [Stream.no_stream] and destroyed streams retain for the work in a context, once a
+   reset has ended that work. Set where they are defined. *)
+let release_ended_work : (nativeint -> unit) ref = ref ignore
 
 module Device = struct
   type t = cu_device
@@ -226,7 +270,34 @@ module Device = struct
     check "cu_device_primary_ctx_release" @@ Cuda.cu_device_primary_ctx_release device
 
   let primary_ctx_reset device =
-    check "cu_device_primary_ctx_reset" @@ Cuda.cu_device_primary_ctx_reset device
+    let ctx = Ctypes.allocate_n cu_context ~count:1 in
+    (* Only this names the primary context, which another library can have made current. *)
+    let retained = Cuda.cu_device_primary_ctx_retain ctx device in
+    if not (is_success retained) then check "cu_device_primary_ctx_retain" retained
+    else
+      let context = Ctypes.(raw_address_of_ptr @@ to_voidp !@ctx) in
+      (* What was made in a context that could not be read may be this one's. *)
+      let epochs = List.map epoch_of [ context; Nativeint.zero ] in
+      let set_ended ended = List.iter (fun epoch -> Atomic.set epoch.ended ended) epochs in
+      (* The epoch ends before the driver call, so a finalizer that runs during it, or right after,
+         already leaves the driver alone. What it skips is destroyed by the reset, or leaks if the
+         driver refuses that. The next epoch only starts after the call: what another thread makes
+         meanwhile counts as destroyed too. *)
+      set_ended true;
+      let reset = Cuda.cu_device_primary_ctx_reset device in
+      if is_success reset then (
+        List.iter (fun epoch -> forget_epoch epoch.context) epochs;
+        !release_ended_work context)
+      else set_ended false;
+      let released = Cuda.cu_device_primary_ctx_release device in
+      attempt_all (fun attempt ->
+          List.iter
+            (fun (message, status) -> attempt (fun () -> check message status))
+            [
+              ("cu_device_primary_ctx_retain", retained);
+              ("cu_device_primary_ctx_reset", reset);
+              ("cu_device_primary_ctx_release", released);
+            ])
 
   let get_free_and_total_mem () =
     let open Ctypes in
@@ -1269,20 +1340,27 @@ type lifetime = Remember : 'a -> lifetime
 
 type delimited_event = {
   event : cu_event;
+  epoch : epoch;
   mutable is_released : bool;
   mutable owner : lifetime option;
       (* The stream the event was recorded on, until the event is released: that stream's finalizer
-         destroys [event], which must not happen during a driver call on an event the user kept. *)
+         destroys [event], which must not happen during a driver call on an event the user kept. And
+         the context, which [no_stream] does not retain: its last release would destroy [event]. *)
 }
 
-let sexp_of_delimited_event { event; is_released; owner = _ } =
+(* Whether the driver no longer has the event, which can also be due to a reset. *)
+let is_released event = event.is_released || Atomic.get event.epoch.ended
+
+let sexp_of_delimited_event ({ event; epoch = _; is_released = _; owner = _ } as delimited) =
   Sexplib0.Sexp.List
     [
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "event"; sexp_of_cu_event event ];
-      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "is_released"; sexp_of_bool is_released ];
+      Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "is_released"; sexp_of_bool (is_released delimited) ];
     ]
 
-let destroy_event event = check "cu_event_destroy" @@ Cuda.cu_event_destroy event
+let destroy_event epoch event =
+  clean_up epoch "cu_event_destroy" (fun () -> Cuda.cu_event_destroy event)
+
 let sexp_of_cu_stream (cu_stream : cu_stream) = sexp_of_voidp @@ Ctypes.to_voidp cu_stream
 
 type deferred_frees =
@@ -1308,8 +1386,8 @@ type free_gate = {
 
 let open_gate () = { async_frees = Atomic.make 0; deferred_frees = Atomic.make (Deferred []) }
 
-(* What a launch uses, in the context it was launched in. That is [Nativeint.zero] on every stream
-   but [no_stream]: they each belong to one context. *)
+(* What a launch uses, in the context it was launched in. In [args_lifetimes] that is
+   [Nativeint.zero] on every stream but [no_stream]: they each belong to one context. *)
 type launch_record = { context : nativeint; serial : int; value : lifetime }
 
 type stream = {
@@ -1322,6 +1400,7 @@ type stream = {
   keep_ctx_alive : cu_context option;
       (* Retains the OCaml value whose finalizer destroys the owning context (see
          [register_context]), so the context cannot be finalized while this stream is alive. *)
+  epoch : epoch; (* Of the stream's context. [endless] for [no_stream], which has none. *)
   mutable capture_baseline : int option;
       (* The next launch's serial number as of [Graph.begin_capture]: the records in
          [args_lifetimes] from it on are the operations captured into the graph, and
@@ -1339,6 +1418,7 @@ let sexp_of_stream
       owned_events;
       stream;
       keep_ctx_alive = _;
+      epoch = _;
       capture_baseline = _;
       destroyed;
       gate = _;
@@ -1406,11 +1486,11 @@ let query_event event =
 let destroy_unreleased event =
   if event.is_released then None
   else
-    let status = Cuda.cu_event_destroy event.event in
-    if is_success status then (
+    let status = unless_ended event.epoch (fun () -> Cuda.cu_event_destroy event.event) in
+    if Option.fold ~none:true ~some:is_success status then (
       event.is_released <- true;
       event.owner <- None);
-    Some status
+    status
 
 let release_event event = Option.iter (check "cu_event_destroy") (destroy_unreleased event)
 
@@ -1438,18 +1518,23 @@ let check_launch message status ~context stream value =
    event, or change the current context. *)
 type completed = { context : nativeint; before : int; events : delimited_event list }
 
+let rec retain_only pending lifetimes =
+  let old = Atomic.get lifetimes in
+  if not (Atomic.compare_and_set lifetimes old (List.filter pending old)) then
+    retain_only pending lifetimes
+
 (* Lets go of what the completed launches use. Each record says by itself whether it is covered, so
    it does not matter what a check inside this one's hook has let go already. *)
 let release_lifetimes ~completed stream =
-  let pending { context; serial; _ } =
-    serial >= completed.before || not (Nativeint.equal context completed.context)
-  in
-  let rec release () =
-    let old = Atomic.get stream.args_lifetimes in
-    if not (Atomic.compare_and_set stream.args_lifetimes old (List.filter pending old)) then
-      release ()
-  in
-  release ()
+  retain_only
+    (fun { context; serial; _ } ->
+      serial >= completed.before || not (Nativeint.equal context completed.context))
+    stream.args_lifetimes
+
+(* No driver call: a reset has destroyed these events. *)
+let release_ended =
+  List.iter (fun (event : delimited_event) ->
+      if Atomic.get event.epoch.ended then release_event event)
 
 (* The events are destroyed in the stream's context, since CUDA does not document that
    [cuEventDestroy] works in another one. Every call is reported even if the hook raises or the
@@ -1457,7 +1542,8 @@ let release_lifetimes ~completed stream =
    stays with the stream, for the next synchronization. *)
 let release_stream ~completed stream =
   release_lifetimes ~completed stream;
-  let unreleased event = not event.is_released in
+  release_ended completed.events;
+  let unreleased event = not (is_released event) in
   let forget_released () = stream.owned_events <- List.filter unreleased stream.owned_events in
   let covered = List.filter unreleased completed.events in
   if covered = [] then forget_released ()
@@ -1484,10 +1570,24 @@ let no_stream =
     owned_events = [];
     stream = Ctypes.(coerce (ptr void) cu_stream null);
     keep_ctx_alive = None;
+    epoch = endless;
     capture_baseline = None;
     destroyed = Atomic.make false;
     gate = open_gate ();
   }
+
+(* What the launches of streams use that the driver refused to synchronize when they were destroyed.
+   Nothing tells when the device is done with it, short of a reset. *)
+let undrained_lifetimes : launch_record list Atomic.t = Atomic.make []
+
+let () =
+  release_ended_work :=
+    fun ended ->
+      let pending ({ context; _ } : launch_record) = not (Nativeint.equal context ended) in
+      List.iter (retain_only pending) [ no_stream.args_lifetimes; undrained_lifetimes ];
+      release_ended no_stream.owned_events;
+      no_stream.owned_events <-
+        List.filter (fun event -> not (is_released event)) no_stream.owned_events
 
 (* Contexts created by this library are destroyed by a [Gc.finalise] finalizer attached to the
    specific OCaml value returned by [Context.create] / [Context.get_primary]. Dependent resources
@@ -1521,10 +1621,10 @@ let register_context (ctx : cu_context) =
   loop ()
 
 (* The current context, with the OCaml value carrying its finalizer if it was created by this
-   library and that value is still reachable. That value is [None] for externally-created contexts,
-   and when no context is current. The hook does not see this query, since it could change the
-   current context, not even when the query fails and raises. *)
-let current_context () : cu_context * cu_context option =
+   library and that value is still reachable, and with its epoch. That value is [None] for
+   externally-created contexts, and when no context is current. The hook does not see this query,
+   since it could change the current context, not even when the query fails and raises. *)
+let current_context () : cu_context * cu_context option * epoch =
   let open Ctypes in
   let ctx = allocate_n cu_context ~count:1 in
   let status = Cuda.cu_ctx_get_current ctx in
@@ -1538,7 +1638,7 @@ let current_context () : cu_context * cu_context option =
       (fun (k, weak) -> if Nativeint.equal k key then Weak.get weak 0 else None)
       (Atomic.get live_contexts)
   in
-  (!@ctx, owner)
+  (!@ctx, owner, epoch_of key)
 
 (* Makes a launch or a check on [stream] by a driver call that also writes the context it ran in,
    and returns that as in [launch_record]. An address says enough: no work of a context outlives
@@ -1557,7 +1657,9 @@ let check_completed stream call =
   (status, { context; before; events })
 
 let keep_alive_current_context () =
-  match current_context () with _, owner -> owner | exception Cuda_error _ -> None
+  match current_context () with
+  | _, owner, epoch -> (owner, epoch)
+  | exception Cuda_error _ -> (None, epoch_of Nativeint.zero)
 
 module Context = struct
   type t = cu_context
@@ -1606,7 +1708,10 @@ module Context = struct
     | USER_COREDUMP_ENABLE -> Unsigned.UInt.of_int64 cu_ctx_user_coredump_enable
     | SYNC_MEMOPS -> Unsigned.UInt.of_int64 cu_ctx_sync_memops
 
-  let destroy ctx = check "cu_ctx_destroy" @@ Cuda.cu_ctx_destroy ctx
+  let destroy ctx =
+    (* Before the driver can reuse the address. *)
+    forget_epoch Ctypes.(raw_address_of_ptr @@ to_voidp ctx);
+    check "cu_ctx_destroy" @@ Cuda.cu_ctx_destroy ctx
 
   let create (flags : flags) device =
     let open Ctypes in
@@ -1743,20 +1848,22 @@ module Context = struct
     Unsigned.Size_t.to_int !@value
 end
 
-(* Makes the driver call [release] by [with_context], and runs [refused] unless it succeeded. Then
-   the hook hears of the push, the release and the pop. An exception from one report hides neither
-   the other reports nor an exception that the caller of this function is already handling. *)
-let release_in_context context message ~refused release =
+(* Makes the driver call [release] by [with_context], and runs [refused] unless it succeeded. Makes
+   none if [epoch] has ended. Then the hook hears of the push, the release and the pop. An exception
+   from one report hides neither the other reports nor an exception that the caller of this function
+   is already handling. *)
+let release_in_context context epoch message ~refused release =
   let report message status = finalize (check message) status in
-  match with_context context release with
-  | pushed, Some (released, restored) ->
-      if not (is_success released) then refused ();
-      report "cu_ctx_push_current" pushed;
-      report message released;
-      report "cu_ctx_pop_current" restored
-  | pushed, None ->
-      refused ();
-      report "cu_ctx_push_current" pushed
+  if not (Atomic.get epoch.ended) then
+    match with_context context (fun () -> unless_ended epoch release) with
+    | pushed, Some (released, restored) ->
+        if not (Option.fold ~none:false ~some:is_success released) then refused ();
+        report "cu_ctx_push_current" pushed;
+        Option.iter (report message) released;
+        report "cu_ctx_pop_current" restored
+    | pushed, None ->
+        refused ();
+        report "cu_ctx_push_current" pushed
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
 
@@ -1784,8 +1891,8 @@ let host_ptr_at ~elem_bytes ?(host_offset = 0) arr =
 let offset_deviceptr dp offset =
   if offset = 0 then dp
   else
-    let (Deviceptr { ptr; freed }) = dp in
-    Deviceptr { ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset); freed }
+    let (Deviceptr { ptr; freed; epoch }) = dp in
+    Deviceptr { ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset); freed; epoch }
 
 let memcpy_H_to_D_impl ?host_offset ?length ?(dst_offset = 0) ~dst ~src memcpy =
   let full_size = Bigarray.Genarray.size_in_bytes src in
@@ -1868,12 +1975,12 @@ module Deviceptr = struct
   let region_of ptr = { base = ptr; offset_bytes = 0 }
   let sexp_of_t = sexp_of_deviceptr
 
-  let equal (Deviceptr { ptr = ptr1; freed = _ }) (Deviceptr { ptr = ptr2; freed = _ }) =
+  let equal (Deviceptr { ptr = ptr1; _ }) (Deviceptr { ptr = ptr2; _ }) =
     Unsigned.UInt64.equal ptr1 ptr2
 
-  let hash (Deviceptr { ptr; freed = _ }) = Unsigned.UInt64.to_int ptr
+  let hash (Deviceptr { ptr; _ }) = Unsigned.UInt64.to_int ptr
 
-  let string_of (Deviceptr { ptr; freed }) =
+  let string_of (Deviceptr { ptr; freed; _ }) =
     let addr = string_of_memptr ptr in
     if Atomic.get freed then addr ^ "/FREED" else addr
 
@@ -1888,17 +1995,36 @@ module Deviceptr = struct
       ~finally:(fun () -> ignore (Sys.opaque_identity allocation))
       (fun () -> check message status)
 
-  let mem_free (Deviceptr { ptr; freed } as allocation) =
-    if Atomic.compare_and_set freed false true then
-      check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
+  (* [cuMemFree] needs no current context, but the driver refuses it while a context is current that
+     a reset has destroyed. A finalizer could not try again, so this sets such contexts aside for
+     the call. The stack can hold more than one. *)
+  let rec cu_mem_free ptr =
+    match Cuda.cu_mem_free ptr with
+    | CUDA_ERROR_CONTEXT_IS_DESTROYED as refused ->
+        let current = Ctypes.allocate_n cu_context ~count:1 in
+        if not (is_success (Cuda.cu_ctx_pop_current current)) then refused
+        else
+          let status = cu_mem_free ptr in
+          ignore (Cuda.cu_ctx_push_current (Ctypes.( !@ ) current) : result);
+          status
+    | status -> status
+
+  (* For an allocation already marked as freed. It stays so without a driver call if a reset has
+     destroyed it. *)
+  let free_marked (Deviceptr { ptr; epoch; _ } as allocation) =
+    Option.iter (check_free allocation "cu_mem_free")
+    @@ unless_ended epoch (fun () -> cu_mem_free ptr)
+
+  let mem_free (Deviceptr { freed; _ } as allocation) =
+    if Atomic.compare_and_set freed false true then free_marked allocation
 
   let mem_alloc ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
-    let keep_ctx_alive = keep_alive_current_context () in
+    let keep_ctx_alive, epoch = keep_alive_current_context () in
     let status = Cuda.cu_mem_alloc deviceptr @@ Unsigned.Size_t.of_int size_in_bytes in
     let own () =
-      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
+      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; epoch } in
       (* The closure is a GC root until [result] is finalized, so the owning context cannot be
          destroyed while the allocation is alive. *)
       Gc.finalise
@@ -1911,7 +2037,7 @@ module Deviceptr = struct
     (* The wrapper's finalizer retries a free that the driver refuses. *)
     own_created "cu_mem_alloc" status ~release:(fun () -> mem_free (own ())) own
 
-  let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed }) ~(src : unit Ctypes.ptr)
+  let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed; _ }) ~(src : unit Ctypes.ptr)
       ~size_in_bytes =
     check_freed ~func:"Deviceptr.memcpy_H_to_D" [ ("dst", freed) ];
     check "cu_memcpy_H_to_D" @@ Cuda.cu_memcpy_H_to_D dst src
@@ -1926,7 +2052,7 @@ module Deviceptr = struct
     memcpy_H_to_D ~dst ~src ();
     dst
 
-  let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed })
+  let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed; _ })
       ~size_in_bytes =
     check_freed ~func:"Deviceptr.memcpy_D_to_H" [ ("src", freed) ];
     check "cu_memcpy_D_to_H" @@ Cuda.cu_memcpy_D_to_H dst src
@@ -1936,8 +2062,8 @@ module Deviceptr = struct
     memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_unsafe
 
   let memcpy_D_to_D ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed })
-      ~src:(Deviceptr { ptr = src; freed = src_freed }) () =
+      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ })
+      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) () =
     check_freed ~func:"Deviceptr.memcpy_D_to_D" [ ("dst", dst_freed); ("src", src_freed) ];
     let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D" in
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
@@ -1947,8 +2073,8 @@ module Deviceptr = struct
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed }) ~dst_ctx
-      ~src:(Deviceptr { ptr = src; freed = src_freed }) ~src_ctx () =
+      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ }) ~dst_ctx
+      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) ~src_ctx () =
     check_freed ~func:"Deviceptr.memcpy_peer" [ ("dst", dst_freed); ("src", src_freed) ];
     let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer" in
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
@@ -1957,17 +2083,17 @@ module Deviceptr = struct
     @@ Cuda.cu_memcpy_peer dst dst_ctx src src_ctx
     @@ Unsigned.Size_t.of_int size_in_bytes
 
-  let memset_d8 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length =
+  let memset_d8 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length =
     check_freed ~func:"Deviceptr.memset_d8" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d8" @@ Cuda.cu_memset_d8 ptr v @@ Unsigned.Size_t.of_int length
 
-  let memset_d16 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length =
+  let memset_d16 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length =
     check_freed ~func:"Deviceptr.memset_d16" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d16" @@ Cuda.cu_memset_d16 ptr v @@ Unsigned.Size_t.of_int length
 
-  let memset_d32 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length =
+  let memset_d32 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length =
     check_freed ~func:"Deviceptr.memset_d32" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d32" @@ Cuda.cu_memset_d32 ptr v @@ Unsigned.Size_t.of_int length
@@ -2282,9 +2408,9 @@ module Module = struct
          original values. *)
       let c_values = CArray.of_list (ptr void) option_values in
       (* Read for each attempt: the hook of a refused one can have changed the current context. *)
-      let context, keep_ctx_alive = current_context () in
+      let context, keep_ctx_alive, epoch = current_context () in
       let unload cu_mod =
-        release_in_context context "cu_module_unload" ~refused:ignore (fun () ->
+        release_in_context context epoch "cu_module_unload" ~refused:ignore (fun () ->
             Cuda.cu_module_unload cu_mod)
       in
       let status =
@@ -2404,8 +2530,9 @@ module Module = struct
     let open Ctypes in
     let devptr = allocate_n cu_deviceptr ~count:1 in
     let size_in_bytes = allocate size_t Unsigned.Size_t.zero in
+    let _, epoch = keep_alive_current_context () in
     check "cu_module_get_global" @@ Cuda.cu_module_get_global devptr size_in_bytes module_ name;
-    (Deviceptr { ptr = !@devptr; freed = Atomic.make false }, !@size_in_bytes)
+    (Deviceptr { ptr = !@devptr; freed = Atomic.make false; epoch }, !@size_in_bytes)
 
   type occupancy_flag = DISABLE_CACHING_OVERRIDE
 
@@ -2487,10 +2614,14 @@ module Stream = struct
      If that synchronization failed, nothing tells when the memory is idle, so a finalizer never
      frees it. An explicit [mem_free] afterwards is the caller's decision.
 
+     A reset of the stream's context, which ends [epoch], destroys the handle and ends the work but
+     leaves the memory. That also leaves [cuMemFree].
+
      Another stream's launch can use the memory too. It retains its arguments until that stream is
      synchronized: see [args_lifetimes]. Boundary: no other operation retains its pointers, so using
      the memory for one on another stream is the caller's to order against the free. *)
-  let free_ordered ~finalizer handle gate (Deviceptr { ptr; freed } as allocation) =
+  let free_ordered ~finalizer epoch handle gate allocation =
+    let (Deviceptr { ptr; freed; epoch = memory_epoch }) = allocation in
     if Atomic.compare_and_set freed false true then
       (* Enter the gate (see [async_frees]) or find it closed. Checking [destroyed] instead would
          race: a free could see the stream live, then call [cuMemFreeAsync] after [destroy] on
@@ -2504,10 +2635,14 @@ module Stream = struct
       if enter () then (
         (* Only the driver call is inside the gate: [check] runs the user's [cuda_call_hook], which
            could call [destroy] on this stream and would then wait on the gate forever. *)
-        match Cuda.cu_mem_free_async ptr handle with
-        | status ->
+        let call () = Cuda.cu_mem_free_async ptr handle in
+        match unless_ended epoch (fun () -> unless_ended memory_epoch call) with
+        | status -> (
             Atomic.decr gate.async_frees;
-            Deviceptr.check_free allocation "cu_mem_free_async" status
+            match status with
+            | None -> Deviceptr.free_marked allocation
+            | Some status ->
+                Option.iter (Deviceptr.check_free allocation "cu_mem_free_async") status)
         | exception e ->
             Atomic.decr gate.async_frees;
             raise e)
@@ -2519,14 +2654,13 @@ module Stream = struct
               if
                 not (Atomic.compare_and_set gate.deferred_frees old (Deferred (allocation :: ptrs)))
               then defer ()
-          | Undrained when finalizer -> Atomic.set freed false
-          | Drained | Undrained ->
-              Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
+          | Undrained when finalizer && not (Atomic.get epoch.ended) -> Atomic.set freed false
+          | Drained | Undrained -> Deviceptr.free_marked allocation
         in
         defer ()
 
   let mem_free stream allocation =
-    free_ordered ~finalizer:false stream.stream stream.gate allocation;
+    free_ordered ~finalizer:false stream.epoch stream.stream stream.gate allocation;
     (* On the caller's last use, a collection inside the gate would otherwise run the stream's
        finalizer, which would wait on the gate forever. A finalizer needs no such care: finalizers
        do not interrupt each other. *)
@@ -2537,20 +2671,22 @@ module Stream = struct
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
     let free, free_dropped =
       if stream != no_stream then (
-        let { stream = handle; gate; keep_ctx_alive; _ } = stream in
+        let { stream = handle; gate; keep_ctx_alive; epoch; _ } = stream in
         ( mem_free stream,
           fun allocation ->
-            free_ordered ~finalizer:true handle gate allocation;
+            free_ordered ~finalizer:true epoch handle gate allocation;
             keep_alive keep_ctx_alive ))
       else
         (* [no_stream] stands for the default stream of whichever context is current, and retains no
            context itself. It is never destroyed, so its frees need no gate. *)
-        let context, keep_ctx_alive = current_context () in
-        let free (Deviceptr { ptr; freed } as allocation) =
+        let context, keep_ctx_alive, epoch = current_context () in
+        let free (Deviceptr { ptr; freed; _ } as allocation) =
           if Atomic.compare_and_set freed false true then
-            release_in_context context "cu_mem_free_async"
-              ~refused:(fun () -> Atomic.set freed false)
-              (fun () -> Cuda.cu_mem_free_async ptr stream.stream);
+            if Atomic.get epoch.ended then Deviceptr.free_marked allocation
+            else
+              release_in_context context epoch "cu_mem_free_async"
+                ~refused:(fun () -> Atomic.set freed false)
+                (fun () -> Cuda.cu_mem_free_async ptr stream.stream);
           keep_alive (allocation, keep_ctx_alive)
         in
         (free, free)
@@ -2560,7 +2696,7 @@ module Stream = struct
       @@ Cuda.cu_mem_alloc_async deviceptr (Unsigned.Size_t.of_int size_in_bytes)
     in
     let own () =
-      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
+      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; epoch = endless } in
       (* The closure retains the owning context, but not [stream]: see [free_gate]. *)
       Gc.finalise (finalize free_dropped) result;
       result
@@ -2569,7 +2705,7 @@ module Stream = struct
        finalizer retries a free that the driver refuses. *)
     own_created "cu_mem_alloc_async" status ~release:(fun () -> free (own ())) own
 
-  let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed }) ~(src : unit Ctypes.ptr)
+  let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed; _ }) ~(src : unit Ctypes.ptr)
       ~size_in_bytes stream =
     check_freed ~func:"Stream.memcpy_H_to_D" [ ("dst", freed) ];
     check "cu_memcpy_H_to_D_async"
@@ -2621,8 +2757,8 @@ module Stream = struct
       List.fold_left
         (fun (tot, unr, unf) e ->
           ( tot + 1,
-            (if not e.is_released then unr + 1 else unr),
-            if (not e.is_released) && query_event e.event then unf + 1 else unf ))
+            (if not (is_released e) then unr + 1 else unr),
+            if (not (is_released e)) && query_event e.event then unf + 1 else unf ))
         (0, 0, 0) stream.owned_events
     in
     (* The stream's finalizer destroys the events. *)
@@ -2640,11 +2776,11 @@ module Stream = struct
     let c_params =
       List.mapi
         (fun i -> function
-          | Tensor (Deviceptr { ptr; freed }) ->
+          | Tensor (Deviceptr { ptr; freed; _ }) ->
               check_freed ~func:"Stream.launch_kernel"
                 [ ("kernel (from 0) parameter " ^ Int.to_string i, freed) ];
               coerce (p uint64_t) (p void) @@ allocate uint64_t ptr
-          | Tensor_at { Deviceptr.base = Deviceptr { ptr; freed }; offset_bytes } ->
+          | Tensor_at { Deviceptr.base = Deviceptr { ptr; freed; _ }; offset_bytes } ->
               check_freed ~func:"Stream.launch_kernel"
                 [ ("kernel (from 0) parameter " ^ Int.to_string i ^ " (base)", freed) ];
               let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset_bytes) in
@@ -2685,7 +2821,7 @@ module Stream = struct
     | HOST -> Unsigned.UInt.of_int64 cu_mem_attach_host
     | SINGLE_stream -> Unsigned.UInt.of_int64 cu_mem_attach_single
 
-  let attach_mem stream (Deviceptr { ptr; freed }) length flag =
+  let attach_mem stream (Deviceptr { ptr; freed; _ }) length flag =
     check_freed ~func:"Stream.attach_mem" [ ("ptr", freed) ];
     check "cu_stream_attach_mem_async"
     @@ with_live_stream ~func:"Stream.attach_mem" stream (fun handle ->
@@ -2700,7 +2836,6 @@ module Stream = struct
 
   let total_live_streams = Atomic.make 0
   let get_total_live_streams () = Atomic.get total_live_streams
-  let undrained_lifetimes = Atomic.make []
 
   let destroy stream =
     (* The compare-and-set makes destruction idempotent and race-free between an eager [destroy] and
@@ -2729,20 +2864,22 @@ module Stream = struct
       in
       let synchronized = ref CUDA_ERROR_UNKNOWN in
       attempt (fun () ->
-          synchronized := Cuda.cu_stream_synchronize stream.stream;
-          call_hook "cu_stream_synchronize" !synchronized);
+          match unless_ended stream.epoch (fun () -> Cuda.cu_stream_synchronize stream.stream) with
+          | None -> ()
+          | Some status ->
+              synchronized := status;
+              call_hook "cu_stream_synchronize" status);
       (* Free the allocations deferred to us if the stream is drained, and publish whether it is, so
-         that later frees need not wait for us: see [free_ordered]. *)
-      let drained = is_success !synchronized in
+         that later frees need not wait for us: see [free_ordered]. A reset ends the work too. *)
+      let drained = is_success !synchronized || Atomic.get stream.epoch.ended in
       let outcome = if drained then Drained else Undrained in
       (match Atomic.exchange stream.gate.deferred_frees outcome with
       | Drained | Undrained -> ()
       | Deferred ptrs ->
           List.iter
-            (fun (Deviceptr { ptr; freed } as allocation) ->
+            (fun (Deviceptr { freed; _ } as allocation) ->
               attempt (fun () ->
-                  if drained then
-                    Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
+                  if drained then Deviceptr.free_marked allocation
                   else (
                     Atomic.set freed false;
                     raise
@@ -2751,15 +2888,17 @@ module Stream = struct
       (* Nothing tells when the device is done with the arguments, and their own finalizers would
          not ask: keep them for the rest of the process. *)
       if not drained then
-        remember ~context:completed.context undrained_lifetimes (Atomic.get stream.args_lifetimes);
+        remember ~context:stream.epoch.context undrained_lifetimes
+          (Atomic.get stream.args_lifetimes);
       attempt (fun () -> release_stream ~completed stream);
-      attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream))
+      attempt (fun () ->
+          clean_up stream.epoch "cu_stream_destroy" (fun () -> Cuda.cu_stream_destroy stream.stream)))
 
   let create ?(non_blocking = false) ?(lower_priority = 0) () =
     let open Ctypes in
     let stream = allocate_n cu_stream ~count:1 in
     (* The creation hook can re-enter CUDA and change the current context. *)
-    let keep_ctx_alive = keep_alive_current_context () in
+    let keep_ctx_alive, epoch = keep_alive_current_context () in
     let status =
       Cuda.cu_stream_create_with_priority stream
         (uint_of_cu_stream_flags ~non_blocking)
@@ -2768,7 +2907,9 @@ module Stream = struct
     let stream =
       (* The handle has never been exposed, so [release] has no queued work to drain. *)
       own_created "cu_stream_create_with_priority" status
-        ~release:(fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy !@stream)
+        ~release:(fun () ->
+          let handle = !@stream in
+          clean_up epoch "cu_stream_destroy" (fun () -> Cuda.cu_stream_destroy handle))
         (fun () ->
           let args_lifetimes = Atomic.make [] in
           let owner =
@@ -2777,6 +2918,7 @@ module Stream = struct
               owned_events = [];
               stream = !@stream;
               keep_ctx_alive;
+              epoch;
               capture_baseline = None;
               destroyed = Atomic.make false;
               gate = open_gate ();
@@ -2831,7 +2973,7 @@ module Stream = struct
     check "cu_stream_synchronize" status;
     release_stream ~completed stream
 
-  let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed })
+  let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed; _ })
       ~size_in_bytes stream =
     check_freed ~func:"Stream.memcpy_D_to_H" [ ("src", freed) ];
     check "cu_memcpy_D_to_H_async"
@@ -2842,8 +2984,8 @@ module Stream = struct
     memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_unsafe
 
   let memcpy_D_to_D ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed })
-      ~src:(Deviceptr { ptr = src; freed = src_freed }) stream =
+      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ })
+      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) stream =
     check_freed ~func:"Stream.memcpy_D_to_D" [ ("dst", dst_freed); ("src", src_freed) ];
     let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D_async" in
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
@@ -2854,8 +2996,8 @@ module Stream = struct
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed }) ~dst_ctx
-      ~src:(Deviceptr { ptr = src; freed = src_freed }) ~src_ctx stream =
+      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ }) ~dst_ctx
+      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) ~src_ctx stream =
     check_freed ~func:"Stream.memcpy_peer" [ ("dst", dst_freed); ("src", src_freed) ];
     let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer_async" in
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
@@ -2864,21 +3006,21 @@ module Stream = struct
     @@ with_live_stream ~func:"Stream.memcpy_peer" stream
     @@ Cuda.cu_memcpy_peer_async dst dst_ctx src src_ctx (Unsigned.Size_t.of_int size_in_bytes)
 
-  let memset_d8 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length stream =
+  let memset_d8 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length stream =
     check_freed ~func:"Stream.memset_d8" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d8_async"
     @@ with_live_stream ~func:"Stream.memset_d8" stream
     @@ Cuda.cu_memset_d8_async ptr v (Unsigned.Size_t.of_int length)
 
-  let memset_d16 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length stream =
+  let memset_d16 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length stream =
     check_freed ~func:"Stream.memset_d16" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d16_async"
     @@ with_live_stream ~func:"Stream.memset_d16" stream
     @@ Cuda.cu_memset_d16_async ptr v (Unsigned.Size_t.of_int length)
 
-  let memset_d32 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length stream =
+  let memset_d32 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length stream =
     check_freed ~func:"Stream.memset_d32" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d32_async"
@@ -2958,11 +3100,10 @@ module Event = struct
       default
       [ blocking_sync; disable_timing; interprocess ]
 
-  let destroy event = destroy_event event
-
   (* [own] makes somebody responsible for destroying the event. The event is destroyed here if [own]
-     raises. *)
-  let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false) own =
+     raises. [epoch] is that of the current context. *)
+  let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false) epoch
+      own =
     let open Ctypes in
     let event = allocate_n cu_event ~count:1 in
     let status =
@@ -2970,17 +3111,17 @@ module Event = struct
         (uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess)
     in
     own_created "cu_event_create" status
-      ~release:(fun () -> destroy !@event)
+      ~release:(fun () -> destroy_event epoch !@event)
       (fun () -> own !@event)
 
   let create ?blocking_sync ?enable_timing ?interprocess () =
-    let keep_ctx_alive = keep_alive_current_context () in
-    create_event ?blocking_sync ?enable_timing ?interprocess (fun event ->
+    let keep_ctx_alive, epoch = keep_alive_current_context () in
+    create_event ?blocking_sync ?enable_timing ?interprocess epoch (fun event ->
         (* The closure is a GC root until [event] is finalized, so the owning context cannot be
            destroyed while the event is alive. *)
         Gc.finalise
           (fun event ->
-            finalize destroy event;
+            finalize (destroy_event epoch) event;
             ignore (Sys.opaque_identity keep_ctx_alive))
           event;
         event)
@@ -3021,7 +3162,7 @@ module Delimited_event = struct
   let sexp_of_t = sexp_of_delimited_event
 
   let query event =
-    event.is_released
+    is_released event
     ||
     let finished = Event.query event.event in
     (* The event keeps its stream alive, whose finalizer would destroy it. *)
@@ -3030,31 +3171,35 @@ module Delimited_event = struct
 
   let record ?blocking_sync ?interprocess ?external_ stream =
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
-    Event.create_event ?blocking_sync ~enable_timing:false ?interprocess (fun event ->
+    let keep_ctx_alive, epoch = keep_alive_current_context () in
+    Event.create_event ?blocking_sync ~enable_timing:false ?interprocess epoch (fun event ->
+        (* The creation hook can reset the context, which destroys the event. *)
+        check_freed ~func:"Delimited_event.record" [ ("event", epoch.ended) ];
         Event.record ?external_ event stream;
         (* The recording hook can destroy the stream, which then no longer releases its events. *)
         check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
-        let result = { event; is_released = false; owner = Some (Remember stream) } in
+        let owner = Some (Remember (stream, keep_ctx_alive)) in
+        let result = { event; epoch; is_released = false; owner } in
         stream.owned_events <- result :: stream.owned_events;
         result)
 
   let synchronize event =
-    if not event.is_released then (
-      Event.synchronize event.event;
-      release_event event)
+    if not (is_released event) then Event.synchronize event.event;
+    release_event event
 
   let wait ?external_ stream event =
-    if not event.is_released then (
+    if not (is_released event) then (
       Event.wait ?external_ stream event.event;
       keep_alive event)
 
-  let is_released event = event.is_released
+  let is_released = is_released
 end
 
 module Graph = struct
   type t =
     | Graph of {
         graph : cu_graph;
+        epoch : epoch; (* Of the context of the captured stream. *)
         destroyed : atomic_bool;
         captured_lifetimes : lifetime list;
             (* The [args_lifetimes] records of the operations captured into this graph (kernels
@@ -3065,19 +3210,24 @@ module Graph = struct
       }
 
   type exec =
-    | Exec of { exec : cu_graph_exec; destroyed : atomic_bool; captured_lifetimes : lifetime list }
+    | Exec of {
+        exec : cu_graph_exec;
+        epoch : epoch;
+        destroyed : atomic_bool;
+        captured_lifetimes : lifetime list;
+      }
 
   let sexp_of_cu_graph (graph : cu_graph) = sexp_of_voidp @@ Ctypes.to_voidp graph
   let sexp_of_cu_graph_exec (exec : cu_graph_exec) = sexp_of_voidp @@ Ctypes.to_voidp exec
 
-  let sexp_of_t (Graph { graph; destroyed; captured_lifetimes = _ }) =
+  let sexp_of_t (Graph { graph; destroyed; _ }) =
     Sexplib0.Sexp.List
       [
         Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "graph"; sexp_of_cu_graph graph ];
         Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "destroyed"; sexp_of_atomic_bool destroyed ];
       ]
 
-  let sexp_of_exec (Exec { exec; destroyed; captured_lifetimes = _ }) =
+  let sexp_of_exec (Exec { exec; destroyed; _ }) =
     Sexplib0.Sexp.List
       [
         Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "exec"; sexp_of_cu_graph_exec exec ];
@@ -3106,9 +3256,9 @@ module Graph = struct
     if is_success status then stream.capture_baseline <- Some baseline;
     check "cu_stream_begin_capture" status
 
-  let destroy (Graph { graph; destroyed; captured_lifetimes = _ }) =
+  let destroy (Graph { graph; epoch; destroyed; _ }) =
     if Atomic.compare_and_set destroyed false true then
-      check "cu_graph_destroy" @@ Cuda.cu_graph_destroy graph
+      clean_up epoch "cu_graph_destroy" (fun () -> Cuda.cu_graph_destroy graph)
 
   let end_capture stream =
     let open Ctypes in
@@ -3120,16 +3270,21 @@ module Graph = struct
         (fun { serial; value; _ } -> if serial >= baseline then Some value else None)
         (Atomic.get stream.args_lifetimes)
     in
-    let keep_ctx_alive = keep_alive_current_context () in
+    let keep_ctx_alive, _ = keep_alive_current_context () in
+    let epoch = stream.epoch in
     let graph = allocate_n cu_graph ~count:1 in
     let status =
       with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
           Cuda.cu_stream_end_capture handle graph)
     in
     own_created "cu_stream_end_capture" status
-      ~release:(fun () -> check "cu_graph_destroy" @@ Cuda.cu_graph_destroy !@graph)
+      ~release:(fun () ->
+        let graph = !@graph in
+        clean_up epoch "cu_graph_destroy" (fun () -> Cuda.cu_graph_destroy graph))
       (fun () ->
-        let result = Graph { graph = !@graph; destroyed = Atomic.make false; captured_lifetimes } in
+        let result =
+          Graph { graph = !@graph; epoch; destroyed = Atomic.make false; captured_lifetimes }
+        in
         (* The closure is a GC root until [result] is finalized, so the owning context cannot be
            destroyed while the graph is alive. *)
         Gc.finalise
@@ -3139,20 +3294,24 @@ module Graph = struct
           result;
         result)
 
-  let exec_destroy (Exec { exec; destroyed; captured_lifetimes = _ }) =
+  let exec_destroy (Exec { exec; epoch; destroyed; _ }) =
     if Atomic.compare_and_set destroyed false true then
-      check "cu_graph_exec_destroy" @@ Cuda.cu_graph_exec_destroy exec
+      clean_up epoch "cu_graph_exec_destroy" (fun () -> Cuda.cu_graph_exec_destroy exec)
 
-  let instantiate (Graph { graph; destroyed; captured_lifetimes }) =
+  let instantiate (Graph { graph; epoch; destroyed; captured_lifetimes }) =
     check_freed ~func:"Graph.instantiate" [ ("graph", destroyed) ];
     let open Ctypes in
     let exec = allocate_n cu_graph_exec ~count:1 in
-    let keep_ctx_alive = keep_alive_current_context () in
+    let keep_ctx_alive, _ = keep_alive_current_context () in
     let status = Cuda.cu_graph_instantiate_with_flags exec graph Unsigned.ULLong.zero in
     own_created "cu_graph_instantiate_with_flags" status
-      ~release:(fun () -> check "cu_graph_exec_destroy" @@ Cuda.cu_graph_exec_destroy !@exec)
+      ~release:(fun () ->
+        let exec = !@exec in
+        clean_up epoch "cu_graph_exec_destroy" (fun () -> Cuda.cu_graph_exec_destroy exec))
       (fun () ->
-        let result = Exec { exec = !@exec; destroyed = Atomic.make false; captured_lifetimes } in
+        let result =
+          Exec { exec = !@exec; epoch; destroyed = Atomic.make false; captured_lifetimes }
+        in
         Gc.finalise
           (fun exec ->
             finalize exec_destroy exec;
@@ -3160,7 +3319,7 @@ module Graph = struct
           result;
         result)
 
-  let launch (Exec { exec; destroyed; captured_lifetimes = _ } as exec_value) stream =
+  let launch (Exec { exec; destroyed; _ } as exec_value) stream =
     check_freed ~func:"Graph.launch" [ ("exec", destroyed) ];
     let status, context =
       in_current_context stream (fun context ->
