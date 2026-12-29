@@ -1,0 +1,6 @@
+Context.synchronize while the context changes: PASS
+Stream.synchronize while the context changes: PASS
+Stream.is_ready while the context changes: PASS
+Stream.launch_kernel while the context changes: PASS
+Graph.launch while the context changes: PASS
+launches from before a reset of the primary context: PASS

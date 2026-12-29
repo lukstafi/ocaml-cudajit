@@ -82,7 +82,12 @@ module Device : sig
   val primary_ctx_reset : t -> unit
   (** Destroys all allocations and resets all state on the primary context. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__PRIMARY__CTX.html#group__cuda__primary__ctx_1ga5d38802e8600340283958a117466ce12}
-       cuDevicePrimaryCtxReset}. *)
+       cuDevicePrimaryCtxReset}.
+
+      The reset leaves the primary context unusable until {!Context.get_primary} is called again,
+      which returns the same context. What launches before the reset used on {!Stream.no_stream}
+      stays retained until that context is then synchronized or found idle, as without a reset: see
+      {!Stream.no_stream}. *)
 
   val get_free_and_total_mem : unit -> int * int
   (** Gets the free memory on the device of the current context according to the OS, and the total

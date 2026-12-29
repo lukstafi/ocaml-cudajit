@@ -1406,8 +1406,7 @@ let check_launch message status ~context stream value =
   check message status
 
 (* The launches that a check of a stream's completion covers: those before [before], in [context].
-   Both are read before the check's driver call: its hook can launch again, check another context's
-   default stream, or change the current context. *)
+   Neither can be read after the check: its hook can launch again, or change the current context. *)
 type completed = { context : nativeint; before : int }
 
 (* Lets go of what the completed launches use. Each record says by itself whether it is covered, so
@@ -1499,16 +1498,21 @@ let current_context () : cu_context * cu_context option =
   in
   (!@ctx, owner)
 
-(* The context for a launch or a check on [stream], as in [launch_record]. An address says enough:
-   no work of a context outlives it. *)
-let stream_context stream =
-  if stream != no_stream then Nativeint.zero
-  else
-    match current_context () with
-    | context, _ -> Ctypes.raw_address_of_ptr @@ Ctypes.to_voidp context
-    | exception Cuda_error _ -> Nativeint.zero (* The driver call that follows reports it. *)
+(* Makes a launch or a check on [stream] by a driver call that also writes the context it ran in,
+   and returns that as in [launch_record]. An address says enough: no work of a context outlives
+   it. *)
+let in_current_context stream call =
+  let context = Ctypes.allocate_n cu_context ~count:1 in
+  let status = call context in
+  ( status,
+    if stream != no_stream then Nativeint.zero
+    else Ctypes.(raw_address_of_ptr @@ to_voidp !@context) )
 
-let launches_so_far stream = { context = stream_context stream; before = Atomic.get next_serial }
+(* Makes a check on [stream] in the same way, and returns the launches it covers. *)
+let check_completed stream call =
+  let before = Atomic.get next_serial in
+  let status, context = in_current_context stream call in
+  (status, { context; before })
 
 let keep_alive_current_context () =
   match current_context () with _, owner -> owner | exception Cuda_error _ -> None
@@ -1648,8 +1652,8 @@ module Context = struct
         ctx)
 
   let synchronize () =
-    let completed = launches_so_far no_stream in
-    check "cu_ctx_synchronize" @@ Cuda.cu_ctx_synchronize ();
+    let status, completed = check_completed no_stream Cuda.cu_ctx_synchronize_in in
+    check "cu_ctx_synchronize" status;
     release_stream ~completed no_stream
 
   let disable_peer_access ctx =
@@ -2621,13 +2625,14 @@ module Stream = struct
         kernel_params
     in
     let c_kernel_params = c_params |> CArray.of_list (p void) in
-    let context = stream_context stream in
-    let status =
-      with_live_stream ~func:"Stream.launch_kernel" stream (fun handle ->
-          Cuda.cu_launch_kernel kernel.Module.func (i2u grid_dim_x) (i2u grid_dim_y)
-            (i2u grid_dim_z) (i2u block_dim_x) (i2u block_dim_y) (i2u block_dim_z)
-            (i2u shared_mem_bytes) handle (CArray.start c_kernel_params)
-          @@ coerce (p void) (p @@ ptr void) null)
+    let status, context =
+      in_current_context stream (fun context ->
+          with_live_stream ~func:"Stream.launch_kernel" stream (fun handle ->
+              Cuda.cu_launch_kernel_in kernel.Module.func (i2u grid_dim_x) (i2u grid_dim_y)
+                (i2u grid_dim_z) (i2u block_dim_x) (i2u block_dim_y) (i2u block_dim_z)
+                (i2u shared_mem_bytes) handle (CArray.start c_kernel_params)
+                (coerce (p void) (p @@ ptr void) null)
+                context))
     in
     (* Remembering [kernel] keeps the module (via [keep_module_alive]) from being unloaded both
        during this call -- destructuring the record earlier would let the GC collect it while
@@ -2693,7 +2698,7 @@ module Stream = struct
       (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
          until all queued GPU work completes. Ignore only the synchronization status: the hook
          itself may raise [Cuda_error]. *)
-      let completed = launches_so_far stream in
+      let completed = { context = Nativeint.zero; before = Atomic.get next_serial } in
       let synchronized = ref CUDA_ERROR_UNKNOWN in
       attempt (fun () ->
           synchronized := Cuda.cu_stream_synchronize stream.stream;
@@ -2772,8 +2777,12 @@ module Stream = struct
     Unsigned.UInt64.of_int64 @@ Unsigned.ULLong.to_int64 !@id
 
   let is_ready stream =
-    let completed = launches_so_far stream in
-    match with_live_stream ~func:"Stream.is_ready" stream Cuda.cu_stream_query with
+    let status, completed =
+      check_completed stream (fun context ->
+          with_live_stream ~func:"Stream.is_ready" stream (fun handle ->
+              Cuda.cu_stream_query_in handle context))
+    in
+    match status with
     | CUDA_ERROR_NOT_READY ->
         check "cu_stream_query" CUDA_SUCCESS;
         false
@@ -2784,9 +2793,12 @@ module Stream = struct
         true
 
   let synchronize stream =
-    let completed = launches_so_far stream in
-    check "cu_stream_synchronize"
-    @@ with_live_stream ~func:"Stream.synchronize" stream Cuda.cu_stream_synchronize;
+    let status, completed =
+      check_completed stream (fun context ->
+          with_live_stream ~func:"Stream.synchronize" stream (fun handle ->
+              Cuda.cu_stream_synchronize_in handle context))
+    in
+    check "cu_stream_synchronize" status;
     release_stream ~completed stream
 
   let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed })
@@ -3120,8 +3132,11 @@ module Graph = struct
 
   let launch (Exec { exec; destroyed; captured_lifetimes = _ } as exec_value) stream =
     check_freed ~func:"Graph.launch" [ ("exec", destroyed) ];
-    let context = stream_context stream in
-    let status = with_live_stream ~func:"Graph.launch" stream (Cuda.cu_graph_launch exec) in
+    let status, context =
+      in_current_context stream (fun context ->
+          with_live_stream ~func:"Graph.launch" stream (fun handle ->
+              Cuda.cu_graph_launch_in exec handle context))
+    in
     (* Retaining [exec_value] until the stream synchronizes (mirroring [Stream.launch_kernel]'s
        argument retention) keeps the GC finalizer from destroying the executable graph — and,
        through it, the captured operations' resources — while the launch is still pending. *)

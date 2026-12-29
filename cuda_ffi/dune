@@ -95,7 +95,8 @@
      -L
      %{read:cuda-compat-libs.txt})))
   (headers
-   ; Two compat shims live in the preamble.
+   ; Two compat shims live in the preamble, and five that also report the
+   ; current context.
    ;
    ; CUDA 13 renamed cuCtxCreate to a 4-argument cuCtxCreate_v4 (an extra
    ; CUctxCreateParams* before the flags), and the classic 3-argument
@@ -108,8 +109,12 @@
    ; NULL-callback case. Dropping the parameter in a shim keeps the null out of
    ; the generated stub, where a ctypes void pointer would be an incompatible
    ; pointer type and a ctypes funptr would carry the wrong calling convention.
+   ;
+   ; The *_in shims report the context that was current for the call. OCaml
+   ; could not tell: between a read of its own and the call, a finalizer can run
+   ; a hook that makes another context current.
    (preamble
-    "#include \"cuda.h\"\n#if defined(__MINGW32__)\nint _fltused = 1;\n#endif\nstatic inline CUresult cudajit_cuCtxCreate_compat(CUcontext *pctx, unsigned int flags, CUdevice dev) {\n#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000\n  return cuCtxCreate(pctx, (CUctxCreateParams *)0, flags, dev);\n#else\n  return cuCtxCreate(pctx, flags, dev);\n#endif\n}\nstatic inline CUresult cudajit_cuOccupancyMaxPotentialBlockSize_compat(int *min_grid_size, int *block_size, CUfunction func, size_t dynamic_smem_bytes, int block_size_limit, unsigned int flags) {\n  return cuOccupancyMaxPotentialBlockSizeWithFlags(min_grid_size, block_size, func, (CUoccupancyB2DSize)0, dynamic_smem_bytes, block_size_limit, flags);\n}"))
+    "#include \"cuda.h\"\n#if defined(__MINGW32__)\nint _fltused = 1;\n#endif\nstatic inline CUresult cudajit_cuCtxCreate_compat(CUcontext *pctx, unsigned int flags, CUdevice dev) {\n#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000\n  return cuCtxCreate(pctx, (CUctxCreateParams *)0, flags, dev);\n#else\n  return cuCtxCreate(pctx, flags, dev);\n#endif\n}\nstatic inline CUresult cudajit_cuOccupancyMaxPotentialBlockSize_compat(int *min_grid_size, int *block_size, CUfunction func, size_t dynamic_smem_bytes, int block_size_limit, unsigned int flags) {\n  return cuOccupancyMaxPotentialBlockSizeWithFlags(min_grid_size, block_size, func, (CUoccupancyB2DSize)0, dynamic_smem_bytes, block_size_limit, flags);\n}\nstatic inline CUresult cudajit_cuCtxSynchronize_in(CUcontext *pctx) {\n  CUresult status = cuCtxGetCurrent(pctx);\n  return status == CUDA_SUCCESS ? cuCtxSynchronize() : status;\n}\nstatic inline CUresult cudajit_cuStreamSynchronize_in(CUstream stream, CUcontext *pctx) {\n  CUresult status = cuCtxGetCurrent(pctx);\n  return status == CUDA_SUCCESS ? cuStreamSynchronize(stream) : status;\n}\nstatic inline CUresult cudajit_cuStreamQuery_in(CUstream stream, CUcontext *pctx) {\n  CUresult status = cuCtxGetCurrent(pctx);\n  return status == CUDA_SUCCESS ? cuStreamQuery(stream) : status;\n}\nstatic inline CUresult cudajit_cuGraphLaunch_in(CUgraphExec exec, CUstream stream, CUcontext *pctx) {\n  CUresult status = cuCtxGetCurrent(pctx);\n  return status == CUDA_SUCCESS ? cuGraphLaunch(exec, stream) : status;\n}\nstatic inline CUresult cudajit_cuLaunchKernel_in(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz, unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared, CUstream stream, void **params, void **extra, CUcontext *pctx) {\n  CUresult status = cuCtxGetCurrent(pctx);\n  return status == CUDA_SUCCESS ? cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared, stream, params, extra) : status;\n}"))
   (type_description
    (instance Types)
    (functor Bindings_types))
