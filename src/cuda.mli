@@ -103,6 +103,8 @@ module Device : sig
       - What was made in a context of {!Context.create} is not affected.
 
       The rest is the caller's duty:
+      - Register host memory again. The reset ends its registration, so the driver then refuses
+        {!Host_memory.unregister} with [CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED].
       - Do not use an older value in any other way. This is not checked, and can crash the process
         or reach newer memory at the same address.
       - Do not call this while another thread or domain uses such a value. Cleaning one up there is

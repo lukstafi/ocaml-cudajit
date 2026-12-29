@@ -727,6 +727,21 @@ let finalizers_during_reset () =
   collect ();
   ignore (Sys.opaque_identity (ctx, again, stream))
 
+(* A registration belongs to an address, not to an OCaml value. So the driver is asked. *)
+let host_memory () =
+  let ctx = use_primary () in
+  let host = Bigarray.(Genarray.create char c_layout [| size_in_bytes |]) in
+  Host_memory.register host;
+  let again = reset_and_reuse () in
+  (match Host_memory.unregister host with
+  | () -> failwith "the memory is still registered"
+  | exception Cuda_error { status; _ }
+    when sexp_of_result status = Sexplib0.Sexp.Atom "CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED" ->
+      ());
+  Host_memory.register host;
+  Host_memory.unregister host;
+  ignore (Sys.opaque_identity (ctx, again))
+
 let captured_nothing () =
   let stream = Stream.create () in
   Graph.begin_capture stream;
@@ -815,6 +830,7 @@ let cases =
     ("Stream.mem_free in Stream.destroy after a reset", free_in_destroy);
     ("Delimited_event.record in Stream.synchronize", record_in_synchronize);
     ("finalizers during the reset", finalizers_during_reset);
+    ("registered host memory", host_memory);
     ("values of a created context", created_context);
   ]
   @ interrupted
