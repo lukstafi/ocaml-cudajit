@@ -34,7 +34,14 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     {!Module.load_data_ex}, {!Deviceptr.mem_alloc}, {!Stream.create}, {!Stream.mem_alloc},
     {!Event.create}, {!Delimited_event.record}, {!Graph.end_capture} and {!Graph.instantiate}. A
     refusal by the driver creates nothing, so nothing is released. Any other call that succeeded
-    keeps its effect when the hook raises. *)
+    keeps its effect when the hook raises.
+
+    The hook can also change the current context. Unloading a module, and the binding's own free of
+    memory allocated on {!Stream.no_stream}, each need a particular context. They push it, release
+    and pop it before the hook hears of these three calls, in that order, with the caller's context
+    current again. An exception from one of these reports does not stop the others. The finalizer of
+    an unrelated value can still run between the three calls. If its hook leaves another context
+    current, the release or the pop applies to that one. *)
 
 val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See

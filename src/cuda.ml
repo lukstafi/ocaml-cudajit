@@ -1407,24 +1407,26 @@ let register_context (ctx : cu_context) =
 
 (* The current context, with the OCaml value carrying its finalizer if it was created by this
    library and that value is still reachable. That value is [None] for externally-created contexts,
-   and when no context is current. Read without the hook, which could change the current context. *)
+   and when no context is current. The hook does not see this query, since it could change the
+   current context, not even when the query fails and raises. *)
 let current_context () : cu_context * cu_context option =
   let open Ctypes in
   let ctx = allocate_n cu_context ~count:1 in
+  let status = Cuda.cu_ctx_get_current ctx in
+  if not (is_success status) then raise @@ Cuda_error { status; message = "cu_ctx_get_current" };
+  let key = raw_address_of_ptr @@ to_voidp !@ctx in
+  (* The same address can be registered more than once (e.g. two [Context.get_primary] calls for the
+     same device), so skip entries whose weak pointer has been cleared: a dead newer wrapper must
+     not shadow a live older one. *)
   let owner =
-    if is_success @@ Cuda.cu_ctx_get_current ctx then
-      let key = raw_address_of_ptr @@ to_voidp !@ctx in
-      (* The same address can be registered more than once (e.g. two [Context.get_primary] calls for
-         the same device), so skip entries whose weak pointer has been cleared: a dead newer wrapper
-         must not shadow a live older one. *)
-      List.find_map
-        (fun (k, weak) -> if Nativeint.equal k key then Weak.get weak 0 else None)
-        (Atomic.get live_contexts)
-    else None
+    List.find_map
+      (fun (k, weak) -> if Nativeint.equal k key then Weak.get weak 0 else None)
+      (Atomic.get live_contexts)
   in
   (!@ctx, owner)
 
-let keep_alive_current_context () = snd (current_context ())
+let keep_alive_current_context () =
+  match current_context () with _, owner -> owner | exception Cuda_error _ -> None
 
 module Context = struct
   type t = cu_context
@@ -1609,14 +1611,31 @@ module Context = struct
     Unsigned.Size_t.to_int !@value
 end
 
-(* Runs [cleanup] with [context] current. A raising hook must neither hide a successful push nor
-   skip its matching pop. *)
-let cleanup_in_context context cleanup =
-  let status = Cuda.cu_ctx_push_current context in
-  finalize (check "cu_ctx_push_current") status;
-  if is_success status then (
-    finalize cleanup ();
-    ignore (Context.pop_current () : cu_context))
+(* Makes the driver call [release] with [context] current, and runs [refused] unless it succeeded.
+   The hook hears of the push, the release and the pop only afterwards: it can change the current
+   context, so running it between them could release in the wrong context or pop the caller's. An
+   exception from one report hides neither the other reports nor an exception that the caller of
+   this function is already handling.
+
+   Boundary: the finalizer of an unrelated value can still run between the calls, hook included. *)
+let release_in_context context message ~refused release =
+  let popped = Ctypes.allocate_n cu_context ~count:1 in
+  let report message status = finalize (check message) status in
+  let pushed = Cuda.cu_ctx_push_current context in
+  if is_success pushed then (
+    match release () with
+    | released ->
+        let restored = Cuda.cu_ctx_pop_current popped in
+        if not (is_success released) then refused ();
+        report "cu_ctx_push_current" pushed;
+        report message released;
+        report "cu_ctx_pop_current" restored
+    | exception exn ->
+        ignore (Cuda.cu_ctx_pop_current popped : result);
+        raise exn)
+  else (
+    refused ();
+    report "cu_ctx_push_current" pushed)
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
 
@@ -2144,8 +2163,8 @@ module Module = struct
       (* Read for each attempt: the hook of a refused one can have changed the current context. *)
       let context, keep_ctx_alive = current_context () in
       let unload cu_mod =
-        cleanup_in_context context (fun () ->
-            check "cu_module_unload" @@ Cuda.cu_module_unload cu_mod)
+        release_in_context context "cu_module_unload" ~refused:ignore (fun () ->
+            Cuda.cu_module_unload cu_mod)
       in
       let status =
         Cuda.cu_module_load_data_ex cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
@@ -2374,12 +2393,14 @@ module Stream = struct
       if stream != no_stream then mem_free stream
       else
         (* [no_stream] stands for the default stream of whichever context is current, and retains no
-           context itself. *)
+           context itself. It is never destroyed, so its frees need no gate. *)
         let context, keep_ctx_alive = current_context () in
-        fun allocation ->
-          if not (Deviceptr.is_freed allocation) then
-            cleanup_in_context context (fun () -> mem_free stream allocation);
-          ignore (Sys.opaque_identity keep_ctx_alive)
+        fun (Deviceptr { ptr; freed } as allocation) ->
+          if Atomic.compare_and_set freed false true then
+            release_in_context context "cu_mem_free_async"
+              ~refused:(fun () -> Atomic.set freed false)
+              (fun () -> Cuda.cu_mem_free_async ptr stream.stream);
+          ignore (Sys.opaque_identity (allocation, keep_ctx_alive))
     in
     let status =
       Cuda.cu_mem_alloc_async deviceptr

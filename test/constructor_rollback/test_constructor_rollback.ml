@@ -131,7 +131,9 @@ let test_stream_refusals stream =
   Graph.exec_destroy exec;
   Graph.destroy graph
 
-let current () = Sexplib0.Sexp.to_string (Context.sexp_of_t (Context.get_current ()))
+let name ctx = Sexplib0.Sexp.to_string (Context.sexp_of_t ctx)
+let current () = name (Context.get_current ())
+let unseen f = with_hook (fun ~message:_ ~status:_ -> ()) f
 
 let test_contexts ctx device =
   let before = current () in
@@ -181,47 +183,39 @@ let test_module_retry () =
     ~expected:(load :: unload_calls) calls
     (saw_original && Nvrtc.string_from_ptx ptx = header)
 
-(* The hook of the refused load makes another context current, so the retry loads there. *)
+(* The hook of the refused load makes another context current, so the retry loads there. The other
+   context's own destruction shows whether the module held on to it or to the first one. *)
 let test_module_context_switch ctx device =
   let load = "cu_module_load_data_ex" in
   let ptx = refused_version () in
   let[@inline never] switching ~on_success f =
-    let other = Context.create [ Context.SCHED_AUTO ] device in
-    let other_name = current () in
+    let other = ref (Some (Context.create [ Context.SCHED_AUTO ] device)) in
     Context.set_current ctx;
-    let switched = ref false in
     let hook ~message ~status =
       if message = load then
-        if is_success status then on_success ()
-        else if not !switched then (
-          switched := true;
-          Context.set_current other)
+        if is_success status then (
+          Context.set_current ctx;
+          other := None;
+          on_success ())
+        else Option.iter Context.set_current !other
     in
-    let result = with_hook hook (fun () -> f other_name) in
-    Context.set_current ctx;
-    result
+    with_hook hook f
   in
-  let pushed = ref "" in
   let calls = start_calls () in
-  let rollback_hook ~message ~status =
-    if message = "cu_ctx_push_current" then
-      pushed := with_hook (fun ~message:_ ~status:_ -> ()) current;
-    calls := entry message status :: !calls
-  in
   let on_success () =
-    cuda_call_hook := Some rollback_hook;
+    cuda_call_hook := Some (fun ~message ~status -> calls := entry message status :: !calls);
+    Gc.full_major ();
     raise Create_hook
   in
-  let in_other =
-    switching ~on_success (fun other_name ->
-        match Module.load_data_ex ptx [] with
-        | _ -> false
-        | exception Create_hook -> !pushed = other_name)
+  let saw_original =
+    switching ~on_success (fun () ->
+        match Module.load_data_ex ptx [] with _ -> false | exception Create_hook -> true)
   in
-  expect "Module.load_data_ex unloads in the context that a refused load's hook switched to"
-    ~expected:unload_calls calls in_other;
+  expect
+    "Module.load_data_ex unloads before the context that a refused load's hook switched to dies"
+    ~expected:unload_calls calls saw_original;
   let calls = start_calls () in
-  let module_ = switching ~on_success:ignore (fun _ -> Module.load_data_ex ptx []) in
+  let module_ = switching ~on_success:ignore (fun () -> Module.load_data_ex ptx []) in
   with_hook (fun ~message ~status -> calls := entry message status :: !calls) Gc.full_major;
   expect "Module.load_data_ex retains the context that a refused load's hook switched to"
     ~expected:[] calls true;
@@ -299,6 +293,47 @@ let test_default_stream_allocation device =
   verdict "Stream.mem_alloc leaves the context current that the hook exposed" (current () = before);
   ignore (Sys.opaque_identity ctx)
 
+(* The hook pops the current context at one of the three reports of a release that needs its own
+   context, and raises at each. It must find the caller's context there, not the release's. *)
+let test_hook_pops_during_release ptx ctx device =
+  let before = current () in
+  let case label ~call ~release create =
+    let pops_at report =
+      let caller = Context.create [ Context.SCHED_AUTO ] device in
+      let owner = Context.create [ Context.SCHED_AUTO ] device in
+      let pop () = unseen (fun () -> name (Context.pop_current ())) in
+      let calls = start_calls () in
+      let created = ref false in
+      let popped = ref "" in
+      let hook ~message ~status =
+        if !created then (
+          calls := entry message status :: !calls;
+          if message = report then popped := pop ();
+          raise Release_hook)
+        else if message = call && is_success status then (
+          created := true;
+          ignore (pop () : string);
+          raise Create_hook)
+      in
+      let saw_original =
+        with_hook hook (fun () -> match create () with _ -> false | exception Create_hook -> true)
+      in
+      expect
+        (Printf.sprintf "%s, hook popping at %s" label report)
+        ~expected:[ "cu_ctx_push_current"; release; "cu_ctx_pop_current" ]
+        calls
+        (saw_original && !popped = name caller && current () = before);
+      Context.set_current ctx;
+      ignore (Sys.opaque_identity (caller, owner))
+    in
+    List.iter pops_at [ "cu_ctx_push_current"; release; "cu_ctx_pop_current" ]
+  in
+  case "Stream.mem_alloc on the default stream" ~call:"cu_mem_alloc_async"
+    ~release:"cu_mem_free_async" (fun () ->
+      ignore (Stream.mem_alloc Stream.no_stream ~size_in_bytes:64 : Deviceptr.t));
+  case "Module.load_data_ex" ~call:"cu_module_load_data_ex" ~release:"cu_module_unload" (fun () ->
+      ignore (Module.load_data_ex ptx [] : Module.t))
+
 (* While any stream is capturing, the driver refuses [cuMemFree]. *)
 let test_refused_rollback capture =
   let retries label ?(before_capture = ignore) ~call ~expected f =
@@ -326,6 +361,17 @@ let test_refused_rollback capture =
   let expected = [ "cu_mem_free refused"; "cu_mem_free" ] in
   retries "Deviceptr.mem_alloc retries a refused rollback" ~call:"cu_mem_alloc" ~expected (fun () ->
       Deviceptr.mem_alloc ~size_in_bytes);
+  retries "Stream.mem_alloc on the default stream retries a refused rollback"
+    ~call:"cu_mem_alloc_async"
+    ~expected:
+      [
+        "cu_ctx_push_current";
+        "cu_mem_free_async refused";
+        "cu_ctx_pop_current";
+        "cu_ctx_push_current";
+        "cu_mem_free_async";
+        "cu_ctx_pop_current";
+      ] (fun () -> Stream.mem_alloc Stream.no_stream ~size_in_bytes);
   let doomed = Stream.create () in
   retries "Stream.mem_alloc retries a refused rollback" ~call:"cu_mem_alloc_async" ~expected
     ~before_capture:(fun () -> Stream.destroy doomed)
@@ -410,6 +456,7 @@ let () =
   test_graphs stream;
   test_allocations stream;
   test_default_stream_allocation device;
+  test_hook_pops_during_release ptx ctx device;
   test_refused_rollback stream;
   test_captured_resources ptx stream;
   test_context_outlives_rollback ptx device;

@@ -16,6 +16,14 @@
   `cuda_call_hook`. It reads the context without the hook, as the other
   constructors do.
 
+- Unloading a module reports `cu_ctx_push_current`, `cu_module_unload` and
+  `cu_ctx_pop_current` to `cuda_call_hook` only after all three calls, with the
+  caller's context current again. A hook that changed the context between them
+  could unload in the wrong context or pop the caller's.
+
+- `Module.load_data_ex` and `Stream.mem_alloc` on `Stream.no_stream` raise before
+  they create anything when the current context cannot be read.
+
 - Memory from `Stream.mem_alloc` on `Stream.no_stream` retains its context, and
   its finalizer frees on that context's default stream. It used the default
   stream of whichever context was current when the finalizer ran.
