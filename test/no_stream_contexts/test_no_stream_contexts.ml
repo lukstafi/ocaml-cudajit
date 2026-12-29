@@ -26,9 +26,12 @@ let in_context context f =
   Context.push_current context;
   Fun.protect ~finally:(fun () -> ignore (Context.pop_current ())) f
 
+let untested =
+  lazy (prerr_endline "Not tested: a context switch during a call, which needs Gc.Memprof")
+
 (* Runs [f] in the context [first] and makes [second] current at the [n]th allocation, as the hook
-   of an unrelated finalizer could. Returns whether [f] got that far. OCaml 5.0 to 5.2 lack
-   Memprof. *)
+   of an unrelated finalizer could. Returns whether [f] got that far. OCaml 5.0 to 5.2 lack Memprof:
+   there the switch comes before [f]. *)
 let switching ~first ~second n f =
   let allocations = ref 0 in
   let on_alloc _ =
@@ -39,7 +42,10 @@ let switching ~first ~second n f =
   let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
   in_context first (fun () ->
       match ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker) with
-      | exception Failure _ -> f ()
+      | exception Failure _ ->
+          Lazy.force untested;
+          Context.set_current second;
+          f ()
       | () -> Fun.protect ~finally:Gc.Memprof.stop f);
   !allocations >= n
 
@@ -54,7 +60,12 @@ let () =
   let idle = Context.create [] device in
   let idle_kernel = compile () in
   ignore (Context.pop_current ());
-  let alloc () = Stream.mem_alloc owner ~size_in_bytes:16 in
+  let alloc () =
+    let ptr = Stream.mem_alloc owner ~size_in_bytes:16 in
+    (* No other stream waits for the allocation. *)
+    Stream.synchronize owner;
+    ptr
+  in
   let freed = ref 0 and running = ref "" in
   (* The free on [owner] does not wait for the launch. *)
   let hook ~message ~status =
