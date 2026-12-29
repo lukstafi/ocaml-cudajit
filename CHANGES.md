@@ -8,6 +8,10 @@
   release of the events now reports `cu_ctx_push_current` and
   `cu_ctx_pop_current` to `cuda_call_hook` instead of `cu_ctx_set_current` (#67).
 
+- `Stream.synchronize` and `Context.synchronize` no longer release a
+  `Delimited_event` that `cuda_call_hook` records during the call. Its work can
+  still be pending. The next synchronization releases it (#67).
+
 - `Context.get_flags` reports its driver call as `cu_ctx_get_flags`, to
   `cuda_call_hook` and in `Cuda_error`. It said `cu_ctx_create` (#67).
 

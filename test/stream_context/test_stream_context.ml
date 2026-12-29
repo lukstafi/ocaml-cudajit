@@ -46,9 +46,9 @@ let test name ?(raising = []) ~context ~stack release =
   let expected_stack = unwind () in
   enter ();
   let calls = ref [] and reported_elsewhere = ref false in
-  let hook ~message ~status:_ =
+  let hook ~message ~status =
     if List.mem message ("cu_ctx_set_current" :: release_calls) then (
-      calls := message :: !calls;
+      calls := (if is_success status then message else message ^ " refused") :: !calls;
       let elsewhere =
         (* The hook must not see its own query. *)
         let hook = !cuda_call_hook in
@@ -102,27 +102,25 @@ let finalizer context start =
   if Stream.get_total_live_streams () <> live then
     verdict "finalizer" (Some "the stream was not collected")
 
-(* The synchronization does not cover an event that the hook records during the release. *)
-let record_during_release context =
-  let stream, _ = stream_with_events context in
+(* A synchronization does not cover an event that a hook records during it. *)
+let record_at message ~context stream synchronize =
+  Context.push_current context;
   let recorded = ref None in
-  let hook ~message ~status:_ =
-    if message = "cu_stream_get_ctx" && !recorded = None then (
-      Context.push_current context;
-      recorded := Some (Delimited_event.record stream);
-      ignore (Context.pop_current ()))
+  let hook ~message:called ~status:_ =
+    if called = message && !recorded = None then recorded := Some (Delimited_event.record stream)
   in
   let released () = Option.map Delimited_event.is_released !recorded in
   let previous = !cuda_call_hook in
   cuda_call_hook := Some hook;
-  Fun.protect ~finally:(fun () -> cuda_call_hook := previous) (fun () -> Stream.synchronize stream);
+  Fun.protect ~finally:(fun () -> cuda_call_hook := previous) synchronize;
   let at_first = released () in
-  Stream.synchronize stream;
-  verdict "event recorded during the release"
+  synchronize ();
+  verdict
+    ("event recorded in the hook of " ^ message)
     (if at_first <> Some false then Some "released by the synchronization before it"
      else if released () <> Some true then Some "not released by the next synchronization"
      else None);
-  Stream.destroy stream
+  ignore (Context.pop_current ())
 
 let () =
   init ();
@@ -149,6 +147,12 @@ let () =
         ~raising:[ "cu_event_destroy"; "cu_ctx_pop_current" ]
         ~context ~stack:[ below; caller ] (explicit release))
     [ ("Stream.synchronize", Stream.synchronize); ("Stream.destroy", Stream.destroy) ];
-  record_during_release context;
+  List.iter
+    (fun message ->
+      let stream, _ = stream_with_events context in
+      record_at message ~context stream (fun () -> Stream.synchronize stream);
+      Stream.destroy stream)
+    [ "cu_stream_synchronize"; "cu_stream_get_ctx" ];
+  record_at "cu_ctx_synchronize" ~context Stream.no_stream Context.synchronize;
   ignore (Sys.opaque_identity [ context; below; caller ]);
   if !failed then exit 1

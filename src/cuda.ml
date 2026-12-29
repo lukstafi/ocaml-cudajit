@@ -1433,9 +1433,10 @@ let check_launch message status ~context stream value =
   if is_success status then remember ~context stream.args_lifetimes value;
   check message status
 
-(* The launches that a check of a stream's completion covers: those before [before], in [context].
-   Neither can be read after the check: its hook can launch again, or change the current context. *)
-type completed = { context : nativeint; before : int }
+(* What a check of a stream's completion covers: the launches before [before], in [context], and
+   [events]. None of it can be read after the check: its hook can launch again, record another
+   event, or change the current context. *)
+type completed = { context : nativeint; before : int; events : delimited_event list }
 
 (* Lets go of what the completed launches use. Each record says by itself whether it is covered, so
    it does not matter what a check inside this one's hook has let go already. *)
@@ -1457,9 +1458,9 @@ let release_lifetimes ~completed stream =
 let release_stream ~completed stream =
   release_lifetimes ~completed stream;
   let unreleased event = not event.is_released in
-  (* Read before any hook runs: the hook can record another event, whose work is pending. *)
-  let covered = List.filter unreleased stream.owned_events in
-  if covered = [] then stream.owned_events <- []
+  let forget_released () = stream.owned_events <- List.filter unreleased stream.owned_events in
+  let covered = List.filter unreleased completed.events in
+  if covered = [] then forget_released ()
   else
     attempt_all (fun attempt ->
         let report message status = attempt (fun () -> check message status) in
@@ -1469,7 +1470,7 @@ let release_stream ~completed stream =
           let pushed, released =
             with_context context (fun () -> List.filter_map destroy_unreleased covered)
           in
-          stream.owned_events <- List.filter unreleased stream.owned_events;
+          forget_released ();
           report "cu_ctx_push_current" pushed;
           Option.iter
             (fun (destroyed, restored) ->
@@ -1549,11 +1550,11 @@ let in_current_context stream call =
     if stream != no_stream then Nativeint.zero
     else Ctypes.(raw_address_of_ptr @@ to_voidp !@context) )
 
-(* Makes a check on [stream] in the same way, and returns the launches it covers. *)
+(* Makes a check on [stream] in the same way, and returns what it covers. *)
 let check_completed stream call =
-  let before = Atomic.get next_serial in
+  let before = Atomic.get next_serial and events = stream.owned_events in
   let status, context = in_current_context stream call in
-  (status, { context; before })
+  (status, { context; before; events })
 
 let keep_alive_current_context () =
   match current_context () with _, owner -> owner | exception Cuda_error _ -> None
@@ -2723,7 +2724,9 @@ module Stream = struct
       (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
          until all queued GPU work completes. Ignore only the synchronization status: the hook
          itself may raise [Cuda_error]. *)
-      let completed = { context = Nativeint.zero; before = Atomic.get next_serial } in
+      let completed =
+        { context = Nativeint.zero; before = Atomic.get next_serial; events = stream.owned_events }
+      in
       let synchronized = ref CUDA_ERROR_UNKNOWN in
       attempt (fun () ->
           synchronized := Cuda.cu_stream_synchronize stream.stream;
