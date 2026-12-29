@@ -86,12 +86,12 @@ let watch value =
 let memory () = (Deviceptr.mem_alloc ~size_in_bytes, Deviceptr.mem_free)
 
 (* Runs [f], and [action] at its [n]th allocation, as the hook of an unrelated finalizer could.
-   Returns whether [f] got that far, and its result. *)
-let at_allocation n action f =
+   [later] runs at each one after that. Returns whether [f] got that far, and its result. *)
+let at_allocation ?(later = ignore) n action f =
   let allocations = ref 0 in
   let on_alloc _ =
     incr allocations;
-    if !allocations = n then action ();
+    if !allocations = n then action () else if !allocations > n then later ();
     None
   in
   let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
@@ -472,6 +472,70 @@ let constructor_interrupted ?context_of make switch () =
   expect "the driver call was never on both sides" (!cleaned > 0 && !skipped > 0);
   ignore (Sys.opaque_identity (primary, created, !kept))
 
+(* Another finalizer raises at each allocation of [Stream.create]. *)
+let exception_in_stream_create () =
+  let ctx = use_primary () in
+  let live = Stream.get_total_live_streams () and destroyed = ref 0 in
+  at_each_allocation (fun n ->
+      let reached = ref true in
+      let[@inline never] create () =
+        match at_allocation n (fun () -> raise Exit) Stream.create with
+        | reached_n, stream ->
+            reached := reached_n;
+            ignore (Sys.opaque_identity stream)
+        | exception Exit -> ()
+      in
+      let calls = calls_of create in
+      expect_accepted calls;
+      let destructions = List.length (List.filter (( = ) "cu_stream_destroy") calls) in
+      expect "the stream was destroyed twice" (destructions <= 1);
+      if !reached then destroyed := !destroyed + destructions;
+      expect "the live streams are miscounted" (Stream.get_total_live_streams () = live);
+      !reached);
+  expect "never after the stream was created" (!destroyed > 0);
+  ignore (Sys.opaque_identity ctx)
+
+(* A finalizer's hook makes a context, and makes it current, at each allocation of [Stream.create].
+   The program drops it at once, and there is a collection at each later allocation. The stream
+   retains the context if the driver used it. The driver tells: it can also be gone before that. *)
+let context_made_in_constructor make_context () =
+  let first = Context.create [] (Lazy.force device) in
+  let used = ref 0 and unused = ref 0 in
+  at_each_allocation (fun n ->
+      let made = ref None and released = ref false in
+      let[@inline never] switch () =
+        let ctx = make_context () in
+        Context.set_current ctx;
+        (* This does not retain it. *)
+        made := Some (Context.sexp_of_t ctx)
+      in
+      let[@inline never] create () =
+        Context.set_current first;
+        match at_allocation ~later:Gc.full_major n switch Stream.create with
+        | exception Cuda_error { status; _ }
+          when sexp_of_result status = Sexplib0.Sexp.Atom "CUDA_ERROR_CONTEXT_IS_DESTROYED" ->
+            true
+        | false, _ -> false
+        | true, stream ->
+            collect ();
+            let is_used = !made = Some (Context.sexp_of_t (Stream.get_context stream)) in
+            incr (if is_used then used else unused);
+            expect "the context was released if and only if the stream did not use it"
+              (!released <> is_used);
+            ignore (Sys.opaque_identity stream);
+            true
+      in
+      (* It must not allocate: a collection there runs it again, in the middle of an update. *)
+      let hook ~message ~status:_ =
+        if message = "cu_ctx_destroy" || message = "cu_device_primary_ctx_release" then
+          released := true
+      in
+      let reached = with_hook hook create in
+      expect_accepted (calls_of ignore);
+      reached);
+  expect "the driver call was never on both sides" (!used > 0 && !unused > 0);
+  ignore (Sys.opaque_identity first)
+
 let interrupted =
   let stream = constructor_interrupted ~context_of:Stream.get_context Stream.create in
   [
@@ -830,6 +894,11 @@ let cases =
     ("Stream.mem_free in Stream.destroy after a reset", free_in_destroy);
     ("Delimited_event.record in Stream.synchronize", record_in_synchronize);
     ("finalizers during the reset", finalizers_during_reset);
+    ("exception in Stream.create", exception_in_stream_create);
+    ( "Stream.create in a context created meanwhile",
+      context_made_in_constructor (fun () -> Context.create [] (Lazy.force device)) );
+    ( "Stream.create in a primary context retained meanwhile",
+      context_made_in_constructor (fun () -> Context.get_primary (Lazy.force device)) );
     ("registered host memory", host_memory);
     ("values of a created context", created_context);
   ]

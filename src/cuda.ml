@@ -1565,6 +1565,7 @@ let undrained_lifetimes : launch_record list Atomic.t = Atomic.make []
    cannot corrupt it by interleaving with an in-progress update. *)
 type 'a registry = (nativeint * 'a Weak.t) list Atomic.t
 
+(* Returns the entry of the value. *)
 let register (registry : 'a registry) context value =
   let weak = Weak.create 1 in
   Weak.set weak 0 (Some value);
@@ -1573,7 +1574,8 @@ let register (registry : 'a registry) context value =
     let entries = (context, weak) :: List.filter (fun (_, w) -> Weak.check w 0) old_entries in
     if not (Atomic.compare_and_set registry old_entries entries) then loop ()
   in
-  loop ()
+  loop ();
+  weak
 
 (* For a reset to find them. Otherwise a delimited event would retain its stream, and the stream
    what its launches use, for as long as the program keeps the event. *)
@@ -1612,15 +1614,27 @@ let () =
    reachable. *)
 let live_contexts : cu_context registry = Atomic.make []
 
+(* For each lookup in progress, the contexts registered since it began. Only the lookup keeps that
+   list alive, so an exception that ends it leaves nothing to clean up. *)
+let lookups : cu_context list Atomic.t registry = Atomic.make []
+
 let register_context (ctx : cu_context) =
-  register live_contexts (Ctypes.raw_address_of_ptr @@ Ctypes.to_voidp ctx) ctx
+  let address = Ctypes.raw_address_of_ptr @@ Ctypes.to_voidp ctx in
+  ignore (register live_contexts address ctx : cu_context Weak.t);
+  (* In this order: a lookup that begins in between finds the context above. *)
+  List.iter
+    (fun (_, weak) -> Option.iter (fun registered -> add_to registered ctx) (Weak.get weak 0))
+    (Atomic.get lookups)
 
 (* Makes the driver call of a constructor, which writes the origin of what it makes. Returns the
    status, the origin, and the OCaml value carrying the finalizer of the context, if this library
    created that and the value is still reachable. The hook has yet to hear of the call. *)
 let make_in_current_context call =
+  (* Only the call tells which context is current, so none may be finalized before the search below:
+     neither those of now nor those that a hook registers until then. *)
+  let registered = Atomic.make [] in
+  let lookup = register lookups 0n registered in
   let entries = Atomic.get live_contexts in
-  (* Only the call tells which context is current, so none may be finalized before that. *)
   let retained = List.filter_map (fun (_, weak) -> Weak.get weak 0) entries in
   let origin = new_origin () in
   let status = call origin in
@@ -1634,6 +1648,9 @@ let make_in_current_context call =
       (Atomic.get live_contexts)
   in
   keep_alive retained;
+  keep_alive registered;
+  (* The next lookup drops the entry. *)
+  Weak.set lookup 0 None;
   (status, origin, owner)
 
 (* Makes a launch or a check on [stream] by a driver call that also writes its origin, and returns
@@ -2873,15 +2890,17 @@ module Stream = struct
               gate = open_gate ();
             }
           in
-          Stdlib.Gc.finalise
-            (fun stream ->
-              finalize destroy stream;
-              keep_alive args_lifetimes)
-            owner;
-          register live_streams (context_address origin) owner;
+          let destroy_dropped stream =
+            finalize destroy stream;
+            keep_alive args_lifetimes
+          in
+          ignore (register live_streams (context_address origin) owner : stream Weak.t);
+          (* Nothing may raise from the count on. Before it, [own_created] destroys the handle;
+             after it, the finalizer does, and takes the stream off the count. *)
+          Atomic.incr total_live_streams;
+          Stdlib.Gc.finalise destroy_dropped owner;
           owner)
     in
-    Atomic.incr total_live_streams;
     stream
 
   let get_context stream =

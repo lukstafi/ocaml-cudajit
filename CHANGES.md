@@ -12,8 +12,11 @@
   `cuda_call_hook` (#70).
 
 - A constructor such as `Event.create` retains the context that its driver call
-  used. It could retain another one if a finalizer's `cuda_call_hook` made that
-  current meanwhile (#70).
+  used. It could retain another one, or none, if a finalizer's `cuda_call_hook`
+  made that current meanwhile (#70).
+
+- `Stream.create` no longer leaves the live stream count one too low if another
+  finalizer raises just before it returns (#70).
 
 - `Stream.mem_free` no longer waits forever if a finalizer's `cuda_call_hook`
   destroys the same stream meanwhile (#70).
