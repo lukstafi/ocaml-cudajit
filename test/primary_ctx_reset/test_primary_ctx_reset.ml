@@ -86,18 +86,29 @@ let watch value =
 let memory () = (Deviceptr.mem_alloc ~size_in_bytes, Deviceptr.mem_free)
 
 (* Runs [f], and [action] at its [n]th allocation, as the hook of an unrelated finalizer could.
-   [later] runs at each one after that. Returns whether [f] got that far, and its result. *)
-let at_allocation ?(later = ignore) n action f =
+   [later] runs at each one after that. Without [binding], the allocations of the generated binding
+   do not count: it allocates the status of a driver call before the library can see it. Returns
+   whether [f] got that far, and its result. *)
+let at_allocation ?(later = ignore) ?(binding = true) n action f =
   let allocations = ref 0 in
-  let on_alloc _ =
-    incr allocations;
-    if !allocations = n then action () else if !allocations > n then later ();
+  let in_binding (allocation : Gc.Memprof.allocation) =
+    match Printexc.backtrace_slots allocation.callstack with
+    | Some slots when Array.length slots > 0 -> (
+        match Printexc.Slot.location slots.(0) with
+        | Some { filename; _ } -> Filename.basename (Filename.dirname filename) = "cuda_ffi"
+        | None -> false)
+    | _ -> false
+  in
+  let on_alloc allocation =
+    if binding || not (in_binding allocation) then (
+      incr allocations;
+      if !allocations = n then action () else if !allocations > n then later ());
     None
   in
   let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
   (match Scanf.sscanf Sys.ocaml_version "%d.%d" (fun major minor -> (major, minor)) with
   | 5, (0 | 1 | 2) -> raise (Skipped "OCaml 5.0 to 5.2 lack Gc.Memprof")
-  | _ -> ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker));
+  | _ -> ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:1 tracker));
   let result = Fun.protect ~finally:Gc.Memprof.stop f in
   (!allocations >= n, result)
 
@@ -494,6 +505,53 @@ let exception_in_stream_create () =
       !reached);
   expect "never after the stream was created" (!destroyed > 0);
   ignore (Sys.opaque_identity ctx)
+
+(* Another finalizer raises at each allocation of [release]. The caller's stack of contexts must
+   stay as it was, and no event may be destroyed twice. *)
+let exception_in_release release () =
+  let make () = Context.create [] (Lazy.force device) in
+  let context = make () in
+  let below = make () in
+  let caller = make () in
+  let rec unwind () =
+    match Context.pop_current () with ctx -> ctx :: unwind () | exception Cuda_error _ -> []
+  in
+  ignore (unwind ());
+  at_each_allocation (fun n ->
+      Context.push_current context;
+      let stream = Stream.create () in
+      let events = List.init 2 (fun _ -> Delimited_event.record stream) in
+      ignore (Context.pop_current ());
+      List.iter Context.push_current [ below; caller ];
+      let reached =
+        match at_allocation ~binding:false n (fun () -> raise Exit) (fun () -> release stream) with
+        | reached, () -> reached
+        | exception Exit -> true
+      in
+      expect "the stack of contexts changed" (unwind () = [ caller; below ]);
+      expect_accepted (calls_of (fun () -> Stream.destroy stream));
+      ignore (Sys.opaque_identity events);
+      reached);
+  ignore (Sys.opaque_identity (context, below, caller))
+
+(* Another finalizer raises at each allocation of a reset. The last wrapper of the context then
+   still releases it, so the reset has given back its own reference. *)
+let exception_in_reset () =
+  at_each_allocation (fun n ->
+      let[@inline never] interrupted () =
+        ignore (Sys.opaque_identity (use_primary ()));
+        match at_allocation n (fun () -> raise Exit) reset with
+        | reached, () -> reached
+        | exception Exit -> true
+      in
+      let reached = interrupted () in
+      let[@inline never] use_again () = ignore (Sys.opaque_identity (use_primary ())) in
+      use_again ();
+      collect ();
+      (match Context.synchronize () with
+      | () -> failwith "the context is still retained"
+      | exception Cuda_error _ -> ());
+      reached)
 
 (* A finalizer's hook makes a context, and makes it current, at each allocation of [Stream.create].
    The program drops it at once, and there is a collection at each later allocation. The stream
@@ -921,6 +979,9 @@ let cases =
     ("Delimited_event.record in Stream.synchronize", record_in_synchronize);
     ("finalizers during the reset", finalizers_during_reset);
     ("exception in Stream.create", exception_in_stream_create);
+    ("exception in Stream.synchronize", exception_in_release Stream.synchronize);
+    ("exception in Stream.destroy", exception_in_release Stream.destroy);
+    ("exception in a reset", exception_in_reset);
     ( "Stream.create in a context created meanwhile",
       context_made_in_constructor (fun () -> Context.create [] (Lazy.force device)) );
     ( "Stream.create in a primary context retained meanwhile",

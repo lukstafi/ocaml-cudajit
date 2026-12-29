@@ -161,7 +161,7 @@ let attempt_all steps =
    created, so any exception before that releases it here, and still reaches the caller when
    [release] fails or its hook raises too. After a refusal there is nothing to release.
 
-   [own] also keeps the context value it captures alive through [release]: the hook can drop the
+   [own] looks the context up, and so keeps it alive through [release]: the hook can drop the
    caller's last reference to it. *)
 let own_created message status ~release own =
   try
@@ -190,14 +190,19 @@ let context_address (origin : origin) =
 (* Waits for a reset in progress, as every clean-up does. *)
 let is_ended origin = Cuda.ended origin <> 0
 
-(* Takes the status of a clean-up, and returns [None] if there was no driver call since the origin
-   has ended. That is for good, so a clean-up can rely on it, and on [is_ended] being true. It must
-   not rely on [is_ended] being false: a reset can come before what follows. *)
-let unless_ended = function
-  | CUDA_ERROR_UNCATEGORIZED 0x10000L (* CUDAJIT_ENDED *) -> None
-  | status -> Some status
+(* Whether the status of a clean-up tells that there was no driver call, since the origin has ended.
+   That is for good, so a clean-up can rely on it, and on [is_ended] being true. It must not rely on
+   [is_ended] being false: a reset can come before what follows.
 
-let clean_up message status = Option.iter (check message) (unless_ended status)
+   This does not allocate, as [unless_ended] does. At any allocation another finalizer can raise, so
+   none may come between a driver call and what depends on its outcome: the matching call, or the
+   note that a value is released. *)
+let is_skipped = function
+  | CUDA_ERROR_UNCATEGORIZED 0x10000L (* CUDAJIT_ENDED *) -> true
+  | _ -> false
+
+let unless_ended status = if is_skipped status then None else Some status
+let clean_up message status = if not (is_skipped status) then check message status
 let init ?(flags = 0) () = check "cu_init" @@ Cuda.cu_init flags
 
 let driver_get_version () =
@@ -262,21 +267,35 @@ module Device = struct
 
   let primary_ctx_reset device =
     let ctx = Ctypes.allocate_n cu_context ~count:1 in
-    (* Only this names the primary context, which another library can have made current. *)
-    let retained = Cuda.cu_device_primary_ctx_retain ctx device in
-    if not (is_success retained) then check "cu_device_primary_ctx_retain" retained
-    else
-      let reset = Cuda.cu_device_primary_ctx_reset_of device (Ctypes.( !@ ) ctx) in
-      if is_success reset then !release_ended_work ();
-      let released = Cuda.cu_device_primary_ctx_release device in
-      attempt_all (fun attempt ->
-          List.iter
-            (fun (message, status) -> attempt (fun () -> check message status))
-            [
-              ("cu_device_primary_ctx_retain", retained);
-              ("cu_device_primary_ctx_reset", reset);
-              ("cu_device_primary_ctx_release", released);
-            ])
+    let retained, reset =
+      match
+        (* Only this names the primary context, which another library can have made current. *)
+        let retained = Cuda.cu_device_primary_ctx_retain ctx device in
+        if is_success retained then
+          let reset = Cuda.cu_device_primary_ctx_reset_of device (Ctypes.( !@ ) ctx) in
+          (retained, Some reset)
+        else (retained, None)
+      with
+      | statuses -> statuses
+      | exception exn ->
+          (* The driver has written [ctx] if it retained the context. *)
+          if not (Ctypes.is_null (Ctypes.( !@ ) ctx)) then
+            ignore (Cuda.cu_device_primary_ctx_release device : result);
+          raise exn
+    in
+    match reset with
+    | None -> check "cu_device_primary_ctx_retain" retained
+    | Some reset ->
+        let released = Cuda.cu_device_primary_ctx_release device in
+        if is_success reset then !release_ended_work ();
+        attempt_all (fun attempt ->
+            List.iter
+              (fun (message, status) -> attempt (fun () -> check message status))
+              [
+                ("cu_device_primary_ctx_retain", retained);
+                ("cu_device_primary_ctx_reset", reset);
+                ("cu_device_primary_ctx_release", released);
+              ])
 
   let get_free_and_total_mem () =
     let open Ctypes in
@@ -1430,14 +1449,16 @@ let with_live_stream ~func stream call =
    Boundary: the finalizer of an unrelated value can still run between the calls, hook included. *)
 let with_context origin call =
   let popped = Ctypes.allocate_n cu_context ~count:1 in
-  match unless_ended (Cuda.cu_ctx_push_current_of origin) with
-  | Some CUDA_SUCCESS as pushed -> (
-      match call () with
-      | result -> (pushed, Some (result, Cuda.cu_ctx_pop_current popped))
-      | exception exn ->
-          ignore (Cuda.cu_ctx_pop_current popped : result);
-          raise exn)
-  | pushed -> (pushed, None)
+  let pushed = Cuda.cu_ctx_push_current_of origin in
+  if not (is_success pushed) then (unless_ended pushed, None)
+  else
+    match call () with
+    | result ->
+        let restored = Cuda.cu_ctx_pop_current popped in
+        (Some pushed, Some (result, restored))
+    | exception exn ->
+        ignore (Cuda.cu_ctx_pop_current popped : result);
+        raise exn
 
 let query_event event =
   match Cuda.cu_event_query event with
@@ -1460,9 +1481,9 @@ let mark_released event =
 let destroy_unreleased event =
   if event.is_released then None
   else
-    let status = unless_ended (Cuda.cu_event_destroy_of event.event event.origin) in
-    if Option.fold ~none:true ~some:is_success status then mark_released event;
-    status
+    let status = Cuda.cu_event_destroy_of event.event event.origin in
+    if is_success status || is_skipped status then mark_released event;
+    unless_ended status
 
 let release_event event = Option.iter (check "cu_event_destroy") (destroy_unreleased event)
 
@@ -1626,19 +1647,30 @@ let register_context (ctx : cu_context) =
     (fun (_, weak) -> Option.iter (fun registered -> add_to registered ctx) (Weak.get weak 0))
     (Atomic.get lookups)
 
-(* Makes the driver call of a constructor, which writes the origin of what it makes. Returns the
-   status, the origin, and the OCaml value carrying the finalizer of the context, if this library
-   created that and the value is still reachable. The hook has yet to hear of the call. *)
-let make_in_current_context call =
-  (* Only the call tells which context is current, so none may be finalized before the search below:
-     neither those of now nor those that a hook registers until then. *)
+(* For a constructor to find the OCaml value that carries the finalizer of the context which its
+   driver call used. Only that call tells which one, so until the search none may be finalized:
+   neither those of the beginning nor those that a hook registers until then. *)
+type lookup = {
+  made_in : origin; (* For the driver call to write. *)
+  finish : unit -> unit; (* The contexts are retained as long as this can be called. *)
+}
+
+let begin_lookup () =
   let registered = Atomic.make [] in
-  let lookup = register lookups 0n registered in
-  let entries = Atomic.get live_contexts in
-  let retained = List.filter_map (fun (_, weak) -> Weak.get weak 0) entries in
-  let origin = new_origin () in
-  let status = call origin in
-  let context = context_address origin in
+  let entry = register lookups 0n registered in
+  let retained = List.filter_map (fun (_, weak) -> Weak.get weak 0) (Atomic.get live_contexts) in
+  let finish () =
+    keep_alive retained;
+    keep_alive registered;
+    (* The next lookup drops the entry. *)
+    Weak.set entry 0 None
+  in
+  { made_in = new_origin (); finish }
+
+(* The value, if this library created the context and the value is still reachable. For [own] of
+   [own_created]: it allocates, and what the driver made has no owner before that. *)
+let find_context lookup =
+  let context = context_address lookup.made_in in
   (* The same address can be registered more than once (e.g. two [Context.get_primary] calls for the
      same device), so skip entries whose weak pointer has been cleared: a dead newer wrapper must
      not shadow a live older one. *)
@@ -1647,11 +1679,8 @@ let make_in_current_context call =
       (fun (k, weak) -> if Nativeint.equal k context then Weak.get weak 0 else None)
       (Atomic.get live_contexts)
   in
-  keep_alive retained;
-  keep_alive registered;
-  (* The next lookup drops the entry. *)
-  Weak.set lookup 0 None;
-  (status, origin, owner)
+  lookup.finish ();
+  owner
 
 (* Makes a launch or a check on [stream] by a driver call that also writes its origin, and returns
    that as in [launch_record]. *)
@@ -1856,13 +1885,19 @@ end
    caller of this function is already handling. *)
 let release_in_context origin message ~refused ~ended release =
   let report message = Option.iter (finalize (check message)) in
-  let pushed, released = with_context origin (fun () -> unless_ended (release ())) in
-  let status = Option.bind released fst in
-  let has_ended = pushed = None || (released <> None && status = None) in
-  if not (has_ended || status = Some CUDA_SUCCESS) then refused ();
-  report "cu_ctx_push_current" pushed;
-  report message status;
-  report "cu_ctx_pop_current" (Option.map snd released);
+  let has_ended =
+    match with_context origin release with
+    | pushed, None ->
+        if pushed <> None then refused ();
+        report "cu_ctx_push_current" pushed;
+        pushed = None
+    | pushed, Some (status, restored) ->
+        if not (is_success status || is_skipped status) then refused ();
+        report "cu_ctx_push_current" pushed;
+        report message (unless_ended status);
+        report "cu_ctx_pop_current" (Some restored);
+        is_skipped status
+  in
   if has_ended then ended ()
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
@@ -1998,8 +2033,8 @@ module Deviceptr = struct
   (* For an allocation already marked as freed. It stays so without a driver call if a reset has
      destroyed it. *)
   let free_marked (Deviceptr { ptr; origin; _ } as allocation) =
-    Option.iter (check_free allocation "cu_mem_free")
-    @@ unless_ended (Cuda.cu_mem_free_of ptr origin)
+    let status = Cuda.cu_mem_free_of ptr origin in
+    if not (is_skipped status) then check_free allocation "cu_mem_free" status
 
   let mem_free (Deviceptr { freed; _ } as allocation) =
     if Atomic.compare_and_set freed false true then free_marked allocation
@@ -2007,11 +2042,11 @@ module Deviceptr = struct
   let mem_alloc ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
-    let status, origin, keep_ctx_alive =
-      make_in_current_context
-      @@ Cuda.cu_mem_alloc_in deviceptr (Unsigned.Size_t.of_int size_in_bytes)
-    in
+    let lookup = begin_lookup () in
+    let origin = lookup.made_in in
+    let status = Cuda.cu_mem_alloc_in deviceptr (Unsigned.Size_t.of_int size_in_bytes) origin in
     let own () =
+      let keep_ctx_alive = find_context lookup in
       let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin } in
       (* The closure is a GC root until [result] is finalized, so the owning context cannot be
          destroyed while the allocation is alive. *)
@@ -2395,14 +2430,15 @@ module Module = struct
       (* The driver can overwrite in/out slots such as log capacities. Each attempt needs the
          original values. *)
       let c_values = CArray.of_list (ptr void) option_values in
-      let status, origin, keep_ctx_alive =
-        make_in_current_context
-        @@ Cuda.cu_module_load_data_ex_in cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
-             (CArray.start c_options) (CArray.start c_values)
-      in
+      let lookup = begin_lookup () in
+      let origin = lookup.made_in in
       let unload cu_mod =
         release_in_context origin "cu_module_unload" ~refused:ignore ~ended:ignore (fun () ->
             Cuda.cu_module_unload_of cu_mod origin)
+      in
+      let status =
+        Cuda.cu_module_load_data_ex_in cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
+          (CArray.start c_options) (CArray.start c_values) origin
       in
       (* The Bigarrays in [options] own the storage behind the log buffer addresses. *)
       ignore (Sys.opaque_identity options);
@@ -2410,6 +2446,7 @@ module Module = struct
       own_created "cu_module_load_data_ex" status
         ~release:(fun () -> unload !@cu_mod)
         (fun () ->
+          let keep_ctx_alive = find_context lookup in
           let result = !@cu_mod in
           (* The closure is a GC root until [result] is finalized, so the owning context cannot be
              destroyed while the module is alive. *)
@@ -2517,10 +2554,9 @@ module Module = struct
     let open Ctypes in
     let devptr = allocate_n cu_deviceptr ~count:1 in
     let size_in_bytes = allocate size_t Unsigned.Size_t.zero in
-    let status, origin, _ =
-      make_in_current_context @@ Cuda.cu_module_get_global_in devptr size_in_bytes module_ name
-    in
-    check "cu_module_get_global" status;
+    let origin = new_origin () in
+    check "cu_module_get_global"
+    @@ Cuda.cu_module_get_global_in devptr size_in_bytes module_ name origin;
     (Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin }, !@size_in_bytes)
 
   type occupancy_flag = DISABLE_CACHING_OVERRIDE
@@ -2626,10 +2662,8 @@ module Stream = struct
             | Drained | Undrained -> Deviceptr.free_marked allocation
           in
           defer ()
-      | status -> (
-          match unless_ended status with
-          | None -> Deviceptr.free_marked allocation
-          | Some status -> Deviceptr.check_free allocation "cu_mem_free_async" status)
+      | status when is_skipped status -> Deviceptr.free_marked allocation
+      | status -> Deviceptr.check_free allocation "cu_mem_free_async" status
 
   let mem_free stream allocation =
     free_ordered ~finalizer:false stream.origin stream.stream stream.gate allocation;
@@ -2640,20 +2674,12 @@ module Stream = struct
   let mem_alloc stream ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
-    let status, origin, keep_ctx_alive =
-      make_in_current_context (fun origin ->
-          with_live_stream ~func:"Stream.mem_alloc" stream (fun handle ->
-              Cuda.cu_mem_alloc_async_in deviceptr
-                (Unsigned.Size_t.of_int size_in_bytes)
-                handle origin))
-    in
-    let free, free_dropped =
-      if stream != no_stream then (
+    let lookup = begin_lookup () in
+    let origin = lookup.made_in in
+    let free, free_dropped, find_context =
+      if stream != no_stream then
         let { stream = handle; gate; keep_ctx_alive; origin; _ } = stream in
-        ( mem_free stream,
-          fun allocation ->
-            free_ordered ~finalizer:true origin handle gate allocation;
-            keep_alive keep_ctx_alive ))
+        (mem_free stream, free_ordered ~finalizer:true origin handle gate, fun () -> keep_ctx_alive)
       else
         (* [no_stream] stands for the default stream of whichever context is current, and retains no
            context itself. *)
@@ -2664,14 +2690,23 @@ module Stream = struct
               ~ended:(fun () -> Deviceptr.free_marked allocation)
               (fun () ->
                 Cuda.cu_mem_free_async_of ptr endless stream.stream origin stream.gate.closed);
-          keep_alive (allocation, keep_ctx_alive)
+          keep_alive allocation
         in
-        (free, free)
+        (free, free, fun () -> find_context lookup)
+    in
+    let status =
+      with_live_stream ~func:"Stream.mem_alloc" stream (fun handle ->
+          Cuda.cu_mem_alloc_async_in deviceptr (Unsigned.Size_t.of_int size_in_bytes) handle origin)
     in
     let own () =
+      let keep_ctx_alive = find_context () in
       let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin = endless } in
       (* The closure retains the owning context, but not [stream]: see [free_gate]. *)
-      Gc.finalise (finalize free_dropped) result;
+      Gc.finalise
+        (fun allocation ->
+          finalize free_dropped allocation;
+          keep_alive keep_ctx_alive)
+        result;
       result
     in
     (* The hook can destroy [stream]. [mem_free] then frees without the dead handle. The wrapper's
@@ -2833,11 +2868,10 @@ module Stream = struct
       in
       let synchronized = ref CUDA_ERROR_UNKNOWN in
       attempt (fun () ->
-          match unless_ended (Cuda.cu_stream_synchronize_of stream.stream stream.origin) with
-          | None -> ()
-          | Some status ->
-              synchronized := status;
-              call_hook "cu_stream_synchronize" status);
+          let status = Cuda.cu_stream_synchronize_of stream.stream stream.origin in
+          if not (is_skipped status) then (
+            synchronized := status;
+            call_hook "cu_stream_synchronize" status));
       (* Free the allocations deferred to us if the stream is drained, and publish whether it is, so
          that later frees need not wait for us: see [free_ordered]. A reset ends the work too. *)
       let drained = is_success !synchronized || is_ended stream.origin in
@@ -2865,11 +2899,12 @@ module Stream = struct
   let create ?(non_blocking = false) ?(lower_priority = 0) () =
     let open Ctypes in
     let stream = allocate_n cu_stream ~count:1 in
-    let status, origin, keep_ctx_alive =
-      make_in_current_context
-      @@ Cuda.cu_stream_create_with_priority_in stream
-           (uint_of_cu_stream_flags ~non_blocking)
-           lower_priority
+    let lookup = begin_lookup () in
+    let origin = lookup.made_in in
+    let status =
+      Cuda.cu_stream_create_with_priority_in stream
+        (uint_of_cu_stream_flags ~non_blocking)
+        lower_priority origin
     in
     let stream =
       (* The handle has never been exposed, so [release] has no queued work to drain. *)
@@ -2883,7 +2918,7 @@ module Stream = struct
               args_lifetimes;
               owned_events = Atomic.make [];
               stream = !@stream;
-              keep_ctx_alive;
+              keep_ctx_alive = find_context lookup;
               origin;
               capture_baseline = None;
               destroyed = Atomic.make false;
@@ -3074,14 +3109,16 @@ module Event = struct
   let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false) own =
     let open Ctypes in
     let event = allocate_n cu_event ~count:1 in
-    let status, origin, keep_ctx_alive =
-      make_in_current_context
-      @@ Cuda.cu_event_create_in event
-           (uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess)
+    let lookup = begin_lookup () in
+    let origin = lookup.made_in in
+    let status =
+      Cuda.cu_event_create_in event
+        (uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess)
+        origin
     in
     own_created "cu_event_create" status
       ~release:(fun () -> destroy_event origin !@event)
-      (fun () -> own !@event origin keep_ctx_alive)
+      (fun () -> own !@event origin (find_context lookup))
 
   let create ?blocking_sync ?enable_timing ?interprocess () =
     create_event ?blocking_sync ?enable_timing ?interprocess (fun event origin keep_ctx_alive ->
@@ -3236,14 +3273,11 @@ module Graph = struct
     check "cu_stream_begin_capture" status
 
   let destroy (Graph ({ graph; origin; destroyed; _ } as value)) =
-    let status =
-      if Atomic.compare_and_set destroyed false true then
-        unless_ended (Cuda.cu_graph_destroy_of graph origin)
-      else None
-    in
+    let was_destroyed = not (Atomic.compare_and_set destroyed false true) in
+    let status = if was_destroyed then CUDA_SUCCESS else Cuda.cu_graph_destroy_of graph origin in
     (* Only after the driver call, which a reset could otherwise still precede. *)
     if is_ended origin then value.captured_lifetimes <- [];
-    Option.iter (check "cu_graph_destroy") status
+    if not was_destroyed then clean_up "cu_graph_destroy" status
 
   let end_capture stream =
     let open Ctypes in
@@ -3257,14 +3291,15 @@ module Graph = struct
     in
     let origin = stream.origin in
     let graph = allocate_n cu_graph ~count:1 in
-    let status, _, keep_ctx_alive =
-      make_in_current_context (fun current ->
-          with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
-              Cuda.cu_stream_end_capture_in handle graph current))
+    let lookup = begin_lookup () in
+    let status =
+      with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
+          Cuda.cu_stream_end_capture_in handle graph lookup.made_in)
     in
     own_created "cu_stream_end_capture" status
       ~release:(fun () -> clean_up "cu_graph_destroy" (Cuda.cu_graph_destroy_of !@graph origin))
       (fun () ->
+        let keep_ctx_alive = find_context lookup in
         let result =
           Graph { graph = !@graph; origin; destroyed = Atomic.make false; captured_lifetimes }
         in
@@ -3278,26 +3313,26 @@ module Graph = struct
         result)
 
   let exec_destroy (Exec ({ exec; origin; destroyed; _ } as value)) =
+    let was_destroyed = not (Atomic.compare_and_set destroyed false true) in
     let status =
-      if Atomic.compare_and_set destroyed false true then
-        unless_ended (Cuda.cu_graph_exec_destroy_of exec origin)
-      else None
+      if was_destroyed then CUDA_SUCCESS else Cuda.cu_graph_exec_destroy_of exec origin
     in
     if is_ended origin then value.captured_lifetimes <- [];
-    Option.iter (check "cu_graph_exec_destroy") status
+    if not was_destroyed then clean_up "cu_graph_exec_destroy" status
 
   let instantiate (Graph { graph; origin; destroyed; captured_lifetimes }) =
     check_freed ~func:"Graph.instantiate" [ ("graph", destroyed) ];
     let open Ctypes in
     let exec = allocate_n cu_graph_exec ~count:1 in
-    let status, _, keep_ctx_alive =
-      make_in_current_context
-      @@ Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero
+    let lookup = begin_lookup () in
+    let status =
+      Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero lookup.made_in
     in
     own_created "cu_graph_instantiate_with_flags" status
       ~release:(fun () ->
         clean_up "cu_graph_exec_destroy" (Cuda.cu_graph_exec_destroy_of !@exec origin))
       (fun () ->
+        let keep_ctx_alive = find_context lookup in
         let result =
           Exec { exec = !@exec; origin; destroyed = Atomic.make false; captured_lifetimes }
         in
