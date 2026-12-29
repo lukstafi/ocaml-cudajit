@@ -94,7 +94,20 @@ module Functions (F : Ctypes.FOREIGN) = struct
         @-> ptr (ptr void)
         @-> returning E.cu_result)
 
+  (* The [*_in] functions also write the context that was current for the call: see the ctypes
+     preamble in cuda_ffi/dune. *)
+  let cu_launch_kernel_in =
+    F.foreign "cudajit_cuLaunchKernel_in"
+      F.(
+        cu_function @-> uint @-> uint @-> uint @-> uint @-> uint @-> uint @-> uint @-> cu_stream
+        @-> ptr (ptr void)
+        @-> ptr (ptr void)
+        @-> ptr cu_context @-> returning E.cu_result)
+
   let cu_ctx_synchronize = F.foreign "cuCtxSynchronize" F.(void @-> returning E.cu_result)
+
+  let cu_ctx_synchronize_in =
+    F.foreign "cudajit_cuCtxSynchronize_in" F.(ptr cu_context @-> returning E.cu_result)
 
   let cu_memcpy_D_to_H =
     F.foreign "cuMemcpyDtoH" F.(ptr void @-> cu_deviceptr @-> size_t @-> returning E.cu_result)
@@ -215,6 +228,13 @@ module Functions (F : Ctypes.FOREIGN) = struct
   let cu_stream_synchronize =
     F.foreign "cuStreamSynchronize" F.(cu_stream @-> returning E.cu_result)
 
+  let cu_stream_query_in =
+    F.foreign "cudajit_cuStreamQuery_in" F.(cu_stream @-> ptr cu_context @-> returning E.cu_result)
+
+  let cu_stream_synchronize_in =
+    F.foreign "cudajit_cuStreamSynchronize_in"
+      F.(cu_stream @-> ptr cu_context @-> returning E.cu_result)
+
   let cu_event_create =
     F.foreign "cuEventCreate" F.(ptr cu_event @-> uint @-> returning E.cu_result)
 
@@ -252,6 +272,10 @@ module Functions (F : Ctypes.FOREIGN) = struct
 
   let cu_graph_launch =
     F.foreign "cuGraphLaunch" F.(cu_graph_exec @-> cu_stream @-> returning E.cu_result)
+
+  let cu_graph_launch_in =
+    F.foreign "cudajit_cuGraphLaunch_in"
+      F.(cu_graph_exec @-> cu_stream @-> ptr cu_context @-> returning E.cu_result)
 
   let cu_device_get_default_mem_pool =
     F.foreign "cuDeviceGetDefaultMemPool"

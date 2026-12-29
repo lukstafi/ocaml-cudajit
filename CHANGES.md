@@ -2,6 +2,24 @@
 
 ### Fixed
 
+- A stream dropped after a launch without synchronizing is now collected, and so
+  are its own allocations among the launch's arguments. They kept each other
+  alive until the process ended. An allocation no longer keeps its stream alive,
+  but an unreleased `Delimited_event` now does. The arguments of a dropped
+  stream's launches, other streams' allocations included, are finalized only
+  after its work is done. If the driver refuses to synchronize a stream being
+  destroyed, neither `Stream.destroy` nor a finalizer frees its remaining
+  allocations or its launches' arguments, which the device may still be using (#66).
+
+- A `cuda_call_hook` can no longer make a stream let go of the arguments of
+  pending work, by raising on a successful launch, or by launching from the hook
+  of a synchronization or query (#66).
+
+- Synchronizing or querying `Stream.no_stream`, or `Context.synchronize`, no
+  longer lets go of the arguments of launches on `no_stream` in another context.
+  They stay retained, with their context, until that context is synchronized or
+  found idle (#66).
+
 - If `cuda_call_hook` raises after a constructor's driver call succeeds, the new
   resource is released before the exception reaches the caller. It used to leak
   in `Context.create`, `Context.get_primary`, `Module.load_data_ex`,
