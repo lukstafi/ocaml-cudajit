@@ -191,7 +191,8 @@ let context_address (origin : origin) =
 let is_ended origin = Cuda.ended origin <> 0
 
 (* Takes the status of a clean-up, and returns [None] if there was no driver call since the origin
-   has ended. *)
+   has ended. That is for good, so a clean-up can rely on it, and on [is_ended] being true. It must
+   not rely on [is_ended] being false: a reset can come before what follows. *)
 let unless_ended = function
   | CUDA_ERROR_UNCATEGORIZED 0x10000L (* CUDAJIT_ENDED *) -> None
   | status -> Some status
@@ -3142,7 +3143,8 @@ module Delimited_event = struct
         result)
 
   let synchronize event =
-    if not (is_released event) then Event.synchronize event.event;
+    if not event.is_released then
+      clean_up "cu_event_synchronize" (Cuda.cu_event_synchronize_of event.event event.origin);
     release_event event
 
   let wait ?external_ stream event =
@@ -3215,9 +3217,14 @@ module Graph = struct
     check "cu_stream_begin_capture" status
 
   let destroy (Graph ({ graph; origin; destroyed; _ } as value)) =
+    let status =
+      if Atomic.compare_and_set destroyed false true then
+        unless_ended (Cuda.cu_graph_destroy_of graph origin)
+      else None
+    in
+    (* Only after the driver call, which a reset could otherwise still precede. *)
     if is_ended origin then value.captured_lifetimes <- [];
-    if Atomic.compare_and_set destroyed false true then
-      clean_up "cu_graph_destroy" (Cuda.cu_graph_destroy_of graph origin)
+    Option.iter (check "cu_graph_destroy") status
 
   let end_capture stream =
     let open Ctypes in
@@ -3252,9 +3259,13 @@ module Graph = struct
         result)
 
   let exec_destroy (Exec ({ exec; origin; destroyed; _ } as value)) =
+    let status =
+      if Atomic.compare_and_set destroyed false true then
+        unless_ended (Cuda.cu_graph_exec_destroy_of exec origin)
+      else None
+    in
     if is_ended origin then value.captured_lifetimes <- [];
-    if Atomic.compare_and_set destroyed false true then
-      clean_up "cu_graph_exec_destroy" (Cuda.cu_graph_exec_destroy_of exec origin)
+    Option.iter (check "cu_graph_exec_destroy") status
 
   let instantiate (Graph { graph; origin; destroyed; captured_lifetimes }) =
     check_freed ~func:"Graph.instantiate" [ ("graph", destroyed) ];

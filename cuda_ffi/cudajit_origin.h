@@ -224,6 +224,7 @@ static inline CUresult cudajit_cuLaunchKernel_in(CUfunction f, unsigned int gx, 
 CUDAJIT_CLEAN_UP(cuModuleUnload, CUmodule, cuModuleUnload)
 CUDAJIT_CLEAN_UP(cuStreamSynchronize, CUstream, cuStreamSynchronize)
 CUDAJIT_CLEAN_UP(cuStreamDestroy, CUstream, cuStreamDestroy)
+CUDAJIT_CLEAN_UP(cuEventSynchronize, CUevent, cuEventSynchronize)
 CUDAJIT_CLEAN_UP(cuEventDestroy, CUevent, cuEventDestroy)
 CUDAJIT_CLEAN_UP(cuGraphDestroy, CUgraph, cuGraphDestroy)
 CUDAJIT_CLEAN_UP(cuGraphExecDestroy, CUgraphExec, cuGraphExecDestroy)

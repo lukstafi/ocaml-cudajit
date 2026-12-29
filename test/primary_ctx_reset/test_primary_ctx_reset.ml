@@ -246,20 +246,20 @@ let stream_lets_go ?(explicit = false) () =
   expect_no_leak ();
   ignore (Sys.opaque_identity (ctx, again, stream, event))
 
+let[@inline never] watched_graph () =
+  let stream = Stream.create () in
+  let ptr = Stream.mem_alloc stream ~size_in_bytes in
+  let module_ = compile () in
+  Graph.begin_capture stream;
+  launch module_ stream ptr;
+  let graph = Graph.end_capture stream in
+  Stream.destroy stream;
+  (watch ptr, graph)
+
 (* The graph and the executable graph each let go of what was captured. *)
 let graphs_let_go () =
   let ctx = use_primary () in
-  let[@inline never] capture () =
-    let stream = Stream.create () in
-    let ptr = Stream.mem_alloc stream ~size_in_bytes in
-    let module_ = compile () in
-    Graph.begin_capture stream;
-    launch module_ stream ptr;
-    let graph = Graph.end_capture stream in
-    Stream.destroy stream;
-    (watch ptr, graph)
-  in
-  let released, graph = capture () in
+  let released, graph = watched_graph () in
   let exec = Graph.instantiate graph in
   let again = reset_and_reuse () in
   expect_calls [] (fun () -> Graph.destroy graph);
@@ -629,18 +629,64 @@ let record_in_synchronize () =
       reached);
   ignore (Sys.opaque_identity ctx)
 
-(* The driver's reset waits for a running kernel. Finalizers that start meanwhile, in another
-   thread, wait for the outcome of the reset: the kernel may still use what they would free. *)
+(* A finalizer's hook resets the context at each allocation of [clean_up]. The program keeps the
+   value. If the driver was not asked to make [call], the value has let go of what it retained. *)
+let lets_go_interrupted call clean_up make () =
+  let kept = ref [ use_primary () ] in
+  let[@inline never] test n =
+    let released, value = make () in
+    let reached = ref false in
+    let calls =
+      calls_of (fun () ->
+          let action () = kept := reset_and_reuse () :: !kept in
+          reached := fst (at_allocation n action (fun () -> clean_up value)))
+    in
+    expect_accepted calls;
+    if !reached && not (List.mem call calls) then
+      expect "the value did not let go of the launch's memory" !released;
+    ignore (Sys.opaque_identity value);
+    !reached
+  in
+  at_each_allocation test;
+  ignore (Sys.opaque_identity !kept)
+
+let[@inline never] watched_event () =
+  let stream = Stream.create () in
+  let ptr = Deviceptr.mem_alloc ~size_in_bytes in
+  launch (compile ()) stream ptr;
+  (watch ptr, Delimited_event.record stream)
+
+let watched_exec () =
+  let released, graph = watched_graph () in
+  let exec = Graph.instantiate graph in
+  (released, exec)
+
+(* The driver's reset waits for a running kernel, and meanwhile another thread collects. The
+   finalizers of one collection run in the reverse order of their attachment: that of [started], the
+   event's, that of [ended]. So the markers tell that finalizers started while the reset ran, and
+   that the library's clean-up of the event ended after it. They do not tell what it waited for. *)
 let finalizers_during_reset () =
   let ctx = use_primary () in
   let kernel = Module.get_function (compile ()) ~name:"spin" in
   let stream = Stream.create () in
-  let kept = ref (Some (event (), Stream.mem_alloc stream ~size_in_bytes)) in
+  let time () = Unix.gettimeofday () in
+  let marker () =
+    let marker = ref nan and finalized = ref nan in
+    Gc.finalise (fun _ -> finalized := time ()) marker;
+    (marker, finalized)
+  in
+  let[@inline never] make () =
+    let ptr = Stream.mem_alloc stream ~size_in_bytes in
+    let last, ended = marker () in
+    let event = event () in
+    let first, started = marker () in
+    (ref (Some (ptr, last, event, first)), started, ended)
+  in
+  let kept, started, ended = make () in
   let[@inline never] launch n =
     Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
       [ Stream.Tensor (Deviceptr.mem_alloc ~size_in_bytes); Stream.Int n ]
   in
-  let time () = Unix.gettimeofday () in
   let seconds n =
     let start = time () in
     launch n;
@@ -650,17 +696,17 @@ let finalizers_during_reset () =
   let n = 10_000_000 in
   ignore (seconds n);
   let n = int_of_float (float_of_int n /. seconds n) in
-  let started = ref nan and freed = ref nan and calls = ref [] in
+  (* The finalizers of what these launches used would run first. *)
+  collect ();
+  let calls = ref [] in
   let finalize_all () =
     Thread.delay 0.3;
     kept := None;
-    started := time ();
     collect ()
   in
   let hook ~message ~status:_ =
-    if message = "cu_event_destroy" || message = "cu_mem_free" || message = "cu_mem_free_async" then (
-      freed := time ();
-      calls := message :: !calls)
+    if message = "cu_event_destroy" || message = "cu_mem_free" || message = "cu_mem_free_async" then
+      calls := message :: !calls
   in
   launch n;
   let thread = Thread.create finalize_all () in
@@ -673,9 +719,10 @@ let finalizers_during_reset () =
         finish)
   in
   if not (start < !started && !started +. 0.2 < finish) then
-    raise (Not_tested "the finalizers did not start during the reset");
+    raise (Not_tested "no finalizer started during the reset");
+  (* After the reset the other thread can be the first to go on. *)
+  expect "the event's clean-up ended during the reset" (finish -. 0.1 < !ended);
   expect ("driver calls: " ^ String.concat "; " !calls) (!calls = [ "cu_mem_free" ]);
-  expect "the memory was freed while the kernel was running" (!freed > !started +. 0.2);
   let again = use_primary () in
   collect ();
   ignore (Sys.opaque_identity (ctx, again, stream))
@@ -759,6 +806,11 @@ let cases =
     ("reset after a launch", reset_after_launch);
     ("reset in Stream.destroy", clean_up_interrupted stream_with_event);
     ("reset in Stream.mem_free", clean_up_interrupted default_stream_memory);
+    ( "reset in Delimited_event.synchronize",
+      lets_go_interrupted "cu_event_destroy" Delimited_event.synchronize watched_event );
+    ("reset in Graph.destroy", lets_go_interrupted "cu_graph_destroy" Graph.destroy watched_graph);
+    ( "reset in Graph.exec_destroy",
+      lets_go_interrupted "cu_graph_exec_destroy" Graph.exec_destroy watched_exec );
     ("Stream.destroy in Stream.mem_free", destroy_in_free);
     ("Stream.mem_free in Stream.destroy after a reset", free_in_destroy);
     ("Delimited_event.record in Stream.synchronize", record_in_synchronize);
