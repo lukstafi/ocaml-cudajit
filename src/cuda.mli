@@ -3,7 +3,14 @@
     Finalizers suppress all exceptions, including those from {!cuda_call_hook}, because they would
     otherwise surface at an unrelated allocation. This includes [Sys.Break], so an interrupt
     delivered during finalization can be lost. Where an explicit cleanup function is available, call
-    it directly to learn of failures. *)
+    it directly to learn of failures.
+
+    Do not let an exception from outside interrupt a call of this library. A finalizer of the
+    program can raise one at any allocation, and so can a signal handler: that of [Sys.catch_break]
+    for Ctrl-C, or one that implements a timeout. It can come between a driver call and the note
+    that the call was made. What the library was making or releasing can then leak, or be released
+    twice, which can crash the process. An exception from {!cuda_call_hook} does no such harm: the
+    library expects it. *)
 
 type result
 (** See
@@ -40,8 +47,11 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     of a stream, and the binding's own free of memory allocated on {!Stream.no_stream}, each need a
     particular context. They push it, release and pop it before the hook hears of these calls, in
     that order, with the caller's context current again. An exception from one of these reports does
-    not stop the others. The finalizer of an unrelated value can still run between the calls. If its
-    hook leaves another context current, the release or the pop applies to that one. *)
+    not stop the others. If {!Device.primary_ctx_reset} has destroyed that context, the memory is
+    freed by [cuMemFree] instead. That too is done before the hook hears of any of these calls, and
+    is the last one it hears of. The finalizer of an unrelated value can still run between the
+    calls. If its hook leaves another context current, the release or the pop applies to that one.
+*)
 
 val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See
@@ -85,9 +95,36 @@ module Device : sig
        cuDevicePrimaryCtxReset}.
 
       The reset leaves the primary context unusable until {!Context.get_primary} is called again,
-      which returns the same context. What launches before the reset used on {!Stream.no_stream}
-      stays retained until that context is then synchronized or found idle, as without a reset: see
-      {!Stream.no_stream}. *)
+      which returns the same context.
+
+      The reset destroys the memory from {!Deviceptr.mem_alloc}, streams, events and modules made in
+      the primary context, and what graphs captured there refer to. The OCaml values of all these
+      can still be cleaned up. Neither a finalizer nor an explicit call, such as
+      {!Deviceptr.mem_free} or {!Stream.destroy}, then makes a driver call, so {!cuda_call_hook}
+      hears of none. The reset itself releases delimited events and lets go of what earlier launches
+      used, also those on {!Stream.no_stream}, which stays usable. A graph lets go of what it
+      captured when it is cleaned up.
+
+      What the reset does not destroy is still released through the driver:
+      - Memory from {!Stream.mem_alloc} belongs to no context, and stays allocated until it is
+        freed. Once its stream is gone that is done by [cuMemFree].
+      - A {!Context.t} of the primary context is released by its finalizer, since a reset leaves the
+        driver's count of these as it was.
+      - What was made in a context of {!Context.create} is not affected.
+
+      The rest is the caller's duty:
+      - Register host memory again. The reset ends its registration, so the driver then refuses
+        {!Host_memory.unregister} with [CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED].
+      - Do not use an older value in any other way. This is not checked, and can crash the process
+        or reach newer memory at the same address.
+      - Do not call this while another thread or domain uses such a value. Cleaning one up there is
+        safe: it waits for the outcome of a reset in progress.
+      - The library only knows of its own resets, not of one that another library in the process
+        makes, or causes by releasing the last reference to the context.
+
+      The call retains the primary context while it runs, to find out which one it is, and
+      {!cuda_call_hook} then hears of the retain, the reset and the release. If the driver refuses
+      the retain, nothing is reset. *)
 
   val get_free_and_total_mem : unit -> int * int
   (** Gets the free memory on the device of the current context according to the OS, and the total
@@ -876,9 +913,9 @@ module Stream : sig
 
       The pointer is finalized using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga41acf4131f672a2a75cd93d3241f10cf}
-       cuMemFreeAsync}, or [cuMemFree] once the stream is destroyed. If the stream's destruction
-      could not synchronize it, the finalizer does not free the memory, since the device may still
-      be using it.
+       cuMemFreeAsync}, or [cuMemFree] once the stream is destroyed or {!Device.primary_ctx_reset}
+      has reset its context. If the stream's destruction could not synchronize it, the finalizer
+      does not free the memory, since the device may still be using it.
 
       The allocation does not keep the stream alive. A stream dropped after a launch is finalized,
       which synchronizes it and lets go of the launch's arguments, to be collected in turn.
@@ -956,6 +993,7 @@ module Stream : sig
       retained until the context of that launch is synchronized, by {!Context.synchronize} or by
       {!synchronize} on [no_stream], or found idle by {!is_ready}. A check in another context does
       not release it. Until then it also keeps the context of the launch alive.
+      {!Device.primary_ctx_reset} releases what was launched in the primary context.
 
       Delimited events are not told apart by context: synchronizing [no_stream] in any context
       releases those recorded on it in every context, even if their work is pending. *)
@@ -1090,7 +1128,8 @@ module Stream : sig
       {!destroy} does not try again.
 
       If the driver refuses the synchronization, work may outlive the stream, so the retained
-      arguments are kept for the rest of the process instead of released.
+      arguments are kept for the rest of the process instead of released, or until
+      {!Device.primary_ctx_reset} resets their context.
 
       Only the first call does anything, even if it raises. It is safe to race with the stream's
       finalizer, which suppresses all exceptions. Call {!destroy} directly to observe errors. For
@@ -1280,7 +1319,8 @@ module Delimited_event : sig
       creation, and gets released (using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
        cuEventDestroy}) when either it or its owner are synchronized (or if neither happens, when it
-      is garbage-collected). It keeps its owner alive until it is released. *)
+      is garbage-collected). It keeps its owner alive until it is released, and the context it was
+      recorded in. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
@@ -1293,7 +1333,8 @@ module Delimited_event : sig
   val is_released : t -> bool
   (** Returns true if the delimited event is already released using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
-       cuEventDestroy}. The event will be released by {!synchronize} and {!Stream.synchronize}. *)
+       cuEventDestroy}. The event will be released by {!synchronize} and {!Stream.synchronize}. Also
+      true once {!Device.primary_ctx_reset} has destroyed the event. *)
 
   val query : t -> bool
   (** See {!Event.query}. [query event] returns [true] when [event] is already released. *)

@@ -1,0 +1,6 @@
+(test
+ (name test_primary_ctx_reset)
+ (libraries cudajit.cuda cudajit.nvrtc sexplib0 threads.posix)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))
