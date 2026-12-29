@@ -117,8 +117,9 @@ let () =
   test_hook "cu_stream_synchronize";
   test_hook ~cuda_error:true "cu_stream_synchronize";
   test_hook "cu_stream_get_ctx";
-  test_hook "cu_ctx_set_current";
+  test_hook "cu_ctx_push_current";
   test_hook "cu_event_destroy";
+  test_hook "cu_ctx_pop_current";
   test_hook "cu_stream_destroy";
   test_nested_release ();
   test_refusal ()

@@ -36,12 +36,12 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     refusal by the driver creates nothing, so nothing is released. Any other call that succeeded
     keeps its effect when the hook raises.
 
-    The hook can also change the current context. Unloading a module, and the binding's own free of
-    memory allocated on {!Stream.no_stream}, each need a particular context. They push it, release
-    and pop it before the hook hears of these three calls, in that order, with the caller's context
-    current again. An exception from one of these reports does not stop the others. The finalizer of
-    an unrelated value can still run between the three calls. If its hook leaves another context
-    current, the release or the pop applies to that one. *)
+    The hook can also change the current context. Unloading a module, releasing the delimited events
+    of a stream, and the binding's own free of memory allocated on {!Stream.no_stream}, each need a
+    particular context. They push it, release and pop it before the hook hears of these calls, in
+    that order, with the caller's context current again. An exception from one of these reports does
+    not stop the others. The finalizer of an unrelated value can still run between the calls. If its
+    hook leaves another context current, the release or the pop applies to that one. *)
 
 val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See
@@ -1082,7 +1082,12 @@ module Stream : sig
       exception with its backtrace and discards later exceptions. A driver error status from
       synchronization alone is ignored, unless a deferred {!mem_free} depended on it. Exceptions
       from {!cuda_call_hook} count even there. Each successfully destroyed event is marked released
-      before its hook runs.
+      before its hook runs. The caller's current context stays current, also when the stream belongs
+      to another one. The same holds for the stream's finalizer.
+
+      One step can be left out: if the driver refuses to name the stream's context or to make it
+      current, the delimited events are not destroyed, and {!destroy} raises that error. A later
+      {!destroy} does not try again.
 
       If the driver refuses the synchronization, work may outlive the stream, so the retained
       arguments are kept for the rest of the process instead of released.
@@ -1114,7 +1119,14 @@ module Stream : sig
   val synchronize : t -> unit
   (** Waits until a stream's tasks are completed. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga15e49dd91ec15991eb7c0a741beb7dad}
-       cuStreamSynchronize}. *)
+       cuStreamSynchronize}.
+
+      It then releases the delimited events recorded on the stream before the call. The caller's
+      current context stays current, also when the stream belongs to another one. If
+      {!cuda_call_hook} raises during the release, or the driver refuses to destroy an event, the
+      remaining events are still released, and the first exception is raised at the end. An event
+      that was not destroyed, for this reason or because the driver refused to make the stream's
+      context current, stays with the stream until the next synchronization. *)
 
   val memset_d8 : ?offset:int -> Deviceptr.t -> Unsigned.uchar -> length:int -> t -> unit
   (** [offset] is a device-side byte offset into [Deviceptr.t] (default 0), letting the memset

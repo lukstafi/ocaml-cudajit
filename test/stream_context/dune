@@ -1,0 +1,6 @@
+(test
+ (name test_stream_context)
+ (libraries cudajit.cuda sexplib0)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))
