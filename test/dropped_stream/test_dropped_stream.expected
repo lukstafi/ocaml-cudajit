@@ -33,6 +33,15 @@ hook launching on a synchronization: PASS
 hook launching on a query: PASS
 hook launching on a context synchronization: PASS
 hook launching on the start of a capture: PASS
+Context.synchronize in another context: PASS
+Context.synchronize in another context from the launch's hook: PASS
+Stream.synchronize in another context: PASS
+Stream.synchronize in another context from the launch's hook: PASS
+Stream.is_ready in another context: PASS
+Stream.is_ready in another context from the launch's hook: PASS
+graph launch, synchronizing another context: PASS
+launch and inner check from the hook of an outer check: PASS
+launch before an outer check with an inner check in its hook: PASS
 explicit free during a refused synchronization: PASS
 allocation dropped after a refused synchronization: PASS
 allocation dropped during a refused synchronization: PASS

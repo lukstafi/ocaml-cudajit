@@ -945,7 +945,15 @@ module Stream : sig
 
   val no_stream : t
   (** The NULL stream which is the main synchronization stream of a device. Manages lifetimes of the
-      corresponding kernel launch parameters. *)
+      corresponding kernel launch parameters.
+
+      It stands for the default stream of whichever context is current. What a launch on it uses is
+      retained until the context of that launch is synchronized, by {!Context.synchronize} or by
+      {!synchronize} on [no_stream], or found idle by {!is_ready}. A check in another context does
+      not release it. Until then it also keeps the context of the launch alive.
+
+      Delimited events are not told apart by context: synchronizing [no_stream] in any context
+      releases those recorded on it in every context, even if their work is pending. *)
 
   val launch_kernel :
     Module.func ->

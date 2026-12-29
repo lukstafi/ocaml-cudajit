@@ -15,6 +15,11 @@
   pending work, by raising on a successful launch, or by launching from the hook
   of a synchronization or query (#66).
 
+- Synchronizing or querying `Stream.no_stream`, or `Context.synchronize`, no
+  longer lets go of the arguments of launches on `no_stream` in another context.
+  They stay retained, with their context, until that context is synchronized or
+  found idle (#66).
+
 - If `cuda_call_hook` raises after a constructor's driver call succeeds, the new
   resource is released before the exception reaches the caller. It used to leak
   in `Context.create`, `Context.get_primary`, `Module.load_data_ex`,

@@ -340,6 +340,94 @@ let () =
       (* Shows in the calls that the graph retained the allocation until here. *)
       Stream.synchronize stream;
       ignore (Sys.opaque_identity exec));
+  (* [no_stream] is the default stream of each context in turn. A check in [idle] lets go of nothing
+     launched in the test's own context, not even from a hook. *)
+  let idle = Context.create [] (Device.get ~ordinal:0) in
+  let idle_kernel = compile () and idle_ptr = Deviceptr.mem_alloc ~size_in_bytes:16 in
+  let launch_idle () = launch idle_kernel Stream.no_stream [ idle_ptr ] in
+  ignore (Context.pop_current ());
+  let in_idle f =
+    Context.push_current idle;
+    f ();
+    ignore (Context.pop_current ())
+  in
+  let marker = Stream.create () in
+  let on_no_stream name ?hook ?(before_marker = []) ?(after_marker = []) ~check run =
+    let armed = ref false in
+    let on_call _ message =
+      match hook with
+      | Some (operation, hook) when message = operation && !armed ->
+          armed := false;
+          hook ()
+      | _ -> ()
+    in
+    test_retained name ~on_call
+      ~stream:(fun () -> Stream.no_stream)
+      ~finish:(fun _ -> check ())
+      ~accept:
+        (List.map
+           (fun last -> before_marker @ (sync :: after_marker) @ last)
+           [ [ free_async ]; [ exec_destroy; free_async ]; [ free_async; exec_destroy ] ])
+      (fun stream ->
+        armed := true;
+        run stream;
+        drop_ptr ();
+        (* What was let go by now is freed before this call. *)
+        Stream.synchronize marker)
+  in
+  let rec wait_ready () = if not (Stream.is_ready Stream.no_stream) then wait_ready () in
+  let checks =
+    [
+      ("Context.synchronize", [ context_sync ], Context.synchronize);
+      ("Stream.synchronize", [ sync ], fun () -> Stream.synchronize Stream.no_stream);
+      ("Stream.is_ready", [], wait_ready);
+    ]
+  in
+  List.iter
+    (fun (name, calls, check) ->
+      on_no_stream (name ^ " in another context") ~check ~before_marker:calls ~after_marker:calls
+        (fun stream ->
+          launch_kept stream;
+          in_idle check);
+      on_no_stream
+        (name ^ " in another context from the launch's hook")
+        ~hook:("cu_launch_kernel", fun () -> in_idle check)
+        ~check ~before_marker:calls ~after_marker:calls launch_kept)
+    checks;
+  let calls = [ context_sync ] and check = Context.synchronize in
+  let source = Stream.create () in
+  on_no_stream "graph launch, synchronizing another context" ~check ~before_marker:(sync :: calls)
+    ~after_marker:calls (fun stream ->
+      let exec = capture source (fun () -> launch_kept source) in
+      Graph.launch exec stream;
+      in_idle check);
+  Stream.destroy source;
+  (* The inner check takes the idle context's record out from under the outer check. *)
+  let launch_then_check_idle launch () =
+    launch ();
+    in_idle check
+  in
+  on_no_stream "launch and inner check from the hook of an outer check" ~check
+    ~hook:(context_sync, launch_then_check_idle (fun () -> launch_kept Stream.no_stream))
+    ~before_marker:(calls @ calls) ~after_marker:calls
+    (fun _ ->
+      in_idle launch_idle;
+      check ());
+  test_retained "launch before an outer check with an inner check in its hook"
+    ~stream:(fun () -> Stream.no_stream)
+    ~finish:(fun _ -> Stream.synchronize marker)
+    ~on_call:
+      (let armed = ref true in
+       fun _ message ->
+         if message = context_sync && !armed then (
+           armed := false;
+           in_idle check))
+    ~accept:[ [ context_sync; context_sync; free_async; sync ] ]
+    (fun stream ->
+      in_idle launch_idle;
+      launch_kept stream;
+      check ());
+  Stream.destroy marker;
   (* The driver refuses to synchronize a stream during its capture, which leaves no way to tell when
      the memory is idle. These cases come last, since they leave memory in the pool. *)
   let refused = sync ^ " refused" in
@@ -393,4 +481,4 @@ let () =
       let other = Stream.create () in
       drop_capturing ~before_capture:Stream.destroy other);
   kept_stream := None;
-  ignore (Sys.opaque_identity (ctx, ptr, host, event))
+  ignore (Sys.opaque_identity (ctx, ptr, host, event, idle, idle_ptr))
