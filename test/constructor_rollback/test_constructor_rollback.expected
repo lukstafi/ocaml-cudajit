@@ -1,0 +1,43 @@
+Context.create refused by the driver releases nothing: PASS
+Module.load_data_ex refused by the driver releases nothing: PASS
+Event.create refused by the driver releases nothing: PASS
+Deviceptr.mem_alloc refused by the driver releases nothing: PASS
+Stream.mem_alloc refused by the driver releases nothing: PASS
+Graph.end_capture refused by the driver releases nothing: PASS
+Graph.instantiate refused by the driver releases nothing: PASS
+Context.create: PASS
+Context.create leaves the previous context current: PASS
+Context.get_primary: PASS
+Module.load_data_ex: PASS
+Module.load_data_ex does not take the hook's exception for a refused PTX version: PASS
+Module.load_data_ex unloads before the context that a refused load's hook switched to dies: PASS
+Module.load_data_ex retains the context that a refused load's hook switched to: PASS
+Event.create: PASS
+Delimited_event.record, creation: PASS
+Delimited_event.record, recording: PASS
+Delimited_event.record on a stream that the creation hook destroyed: PASS
+Delimited_event.record on a stream that the recording hook destroyed: PASS
+Graph.end_capture: PASS
+Graph.end_capture leaves the stream ready for work and another capture: PASS
+Graph.instantiate: PASS
+Deviceptr.mem_alloc: PASS
+Stream.mem_alloc: PASS
+Stream.mem_alloc on a stream that the hook destroyed: PASS
+Stream.mem_alloc on the default stream of a context that the hook popped: PASS
+Stream.mem_alloc leaves the context current that the hook exposed: PASS
+Stream.mem_alloc on the default stream, hook popping at cu_ctx_push_current: PASS
+Stream.mem_alloc on the default stream, hook popping at cu_mem_free_async: PASS
+Stream.mem_alloc on the default stream, hook popping at cu_ctx_pop_current: PASS
+Module.load_data_ex, hook popping at cu_ctx_push_current: PASS
+Module.load_data_ex, hook popping at cu_module_unload: PASS
+Module.load_data_ex, hook popping at cu_ctx_pop_current: PASS
+Deviceptr.mem_alloc retries a refused rollback: PASS
+Stream.mem_alloc on the default stream retries a refused rollback: PASS
+Stream.mem_alloc retries a refused rollback: PASS
+Graph.end_capture keeps the captured module when the hook synchronizes the stream: PASS
+The context outlives a rollback: PASS
+Deviceptr.mem_alloc retains the context it was created in: PASS
+Stream.mem_alloc on the default stream retains the context it was created in: PASS
+Event.create retains the context it was created in: PASS
+Graph.end_capture retains the context it was created in: PASS
+Graph.instantiate retains the context it was created in: PASS

@@ -26,7 +26,22 @@ val is_success : result -> bool
 
 val cuda_call_hook : (message:string -> status:result -> unit) option ref
 (** The functions called before and after every {!Cuda_ffi.Bindings.Functions} call. [message] is
-    the snake-case variant of the corresponding CUDA function name. *)
+    the snake-case variant of the corresponding CUDA function name.
+
+    The hook can raise. If it does so after the driver created something, the constructor attempts
+    to release the new resource immediately and propagates the hook's exception, even if the release
+    fails or its hook raises too. This holds for {!Context.create}, {!Context.get_primary},
+    {!Module.load_data_ex}, {!Deviceptr.mem_alloc}, {!Stream.create}, {!Stream.mem_alloc},
+    {!Event.create}, {!Delimited_event.record}, {!Graph.end_capture} and {!Graph.instantiate}. A
+    refusal by the driver creates nothing, so nothing is released. Any other call that succeeded
+    keeps its effect when the hook raises.
+
+    The hook can also change the current context. Unloading a module, and the binding's own free of
+    memory allocated on {!Stream.no_stream}, each need a particular context. They push it, release
+    and pop it before the hook hears of these three calls, in that order, with the caller's context
+    current again. An exception from one of these reports does not stop the others. The finalizer of
+    an unrelated value can still run between the three calls. If its hook leaves another context
+    current, the release or the pop applies to that one. *)
 
 val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See
@@ -319,7 +334,10 @@ module Context : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CTX.html#group__cuda__ctx_1ga27a365aebb0eb548166309f58a1e8b8e}
        ctxDestroy}. Streams, events, modules and device memory created while this context is current
       retain the context value, so it is not finalized (and the CUDA context not destroyed) while
-      any of them is still alive. *)
+      any of them is still alive.
+
+      If {!cuda_call_hook} raises after the creation, destroying the context also pops it from the
+      stack, provided that the hook left it current. *)
 
   val get_flags : unit -> flags
   (** See
@@ -334,7 +352,8 @@ module Context : sig
       The context is finalized using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__PRIMARY__CTX.html#group__cuda__primary__ctx_1gaf2a8bc16f8df0c88031f6a1ba3d6e8ad}
        cuDevicePrimaryCtxRelease}. The underlying CUDA context will be reset once the last reference
-      to it is released. *)
+      to it is released. If {!cuda_call_hook} raises after the retain, that one reference is
+      released. *)
 
   val get_device : unit -> Device.t
   (** See
@@ -451,7 +470,10 @@ module Deviceptr : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
        cuMemFree}. This is safe
       {{:https://stackoverflow.com/questions/70767180/cumemallocing-memory-in-one-cuda-context-and-freeing-it-in-another-why-does}
-       without needing to set the proper context}. *)
+       without needing to set the proper context}.
+
+      If {!cuda_call_hook} raises after the allocation, the memory is freed immediately. If the
+      driver refuses that free, a finalizer retries it. *)
 
   val is_freed : t -> bool
   (** [is_freed ptr] reads the binding's flag. It is true while a free is in progress and stays true
@@ -849,7 +871,14 @@ module Stream : sig
 
       The pointer is finalized using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga41acf4131f672a2a75cd93d3241f10cf}
-       cuMemFreeAsync}. *)
+       cuMemFreeAsync}.
+
+      If {!cuda_call_hook} raises after the allocation, the memory is freed immediately as by
+      {!mem_free}, so also when the hook has destroyed the stream. If the driver refuses that free,
+      a finalizer retries it.
+
+      An allocation on {!no_stream} retains the context it was made in. That context is made current
+      for the immediate free and for the finalizer's. *)
 
   val mem_free : t -> Deviceptr.t -> unit
   (** See
@@ -1215,7 +1244,10 @@ module Delimited_event : sig
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
   val record : ?blocking_sync:bool -> ?interprocess:bool -> ?external_:bool -> Stream.t -> t
-  (** Combines {!Event.create} and {!Event.record} to create an event owned by the given stream. *)
+  (** Combines {!Event.create} and {!Event.record} to create an event owned by the given stream. If
+      either step raises after the event was created, the event is destroyed immediately and the
+      stream does not own it. If {!cuda_call_hook} destroys the stream meanwhile, this also applies
+      and {!Use_after_free} is raised. *)
 
   val is_released : t -> bool
   (** Returns true if the delimited event is already released using
@@ -1278,7 +1310,10 @@ module Graph : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html#group__cuda__graph_1ga718cfd9681f078693d4be2426fd689c8}
        cuGraphDestroy}; it can also be released eagerly with {!destroy}. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga03dab8b2ba76b00718955177a929970c}
-       cuStreamEndCapture}. *)
+       cuStreamEndCapture}.
+
+      If {!cuda_call_hook} raises after the driver ended the capture, the graph is destroyed and the
+      stream is no longer capturing: it can be used, or captured again. *)
 
   val instantiate : t -> exec
   (** Creates an executable graph from a captured graph; the template can be destroyed afterwards.
