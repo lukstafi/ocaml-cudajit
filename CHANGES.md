@@ -12,6 +12,10 @@
   longer makes these constructors retain the wrong context or drop the captured
   resources.
 
+- `Module.load_data_ex` no longer reports `cu_ctx_get_current` to
+  `cuda_call_hook`. It reads the context without the hook, as the other
+  constructors do.
+
 - Memory from `Stream.mem_alloc` on `Stream.no_stream` retains its context, and
   its finalizer frees on that context's default stream. It used the default
   stream of whichever context was current when the finalizer ran.
