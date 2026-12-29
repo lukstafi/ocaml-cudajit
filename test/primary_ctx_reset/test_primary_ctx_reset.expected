@@ -35,6 +35,7 @@ reset after a launch: PASS
 reset in Stream.destroy: PASS
 reset in Stream.mem_free: PASS
 Stream.destroy in Stream.mem_free: PASS
+Stream.mem_free in Stream.destroy after a reset: PASS
 finalizers during the reset: PASS
 values of a created context: PASS
 Stream.create interrupted by a switch to the primary context: PASS

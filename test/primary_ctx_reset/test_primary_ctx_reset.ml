@@ -587,6 +587,34 @@ let destroy_in_free () =
   expect_no_leak ();
   ignore (Sys.opaque_identity ctx)
 
+(* A finalizer frees a stream's memory at each allocation of the stream's destruction, which finds
+   the context reset. *)
+let free_in_destroy () =
+  let kept = ref [ use_primary () ] and streams = ref [] in
+  let next () =
+    (* A reset takes long. *)
+    if !streams = [] then (
+      let make _ =
+        let stream = Stream.create () in
+        (stream, Stream.mem_alloc stream ~size_in_bytes)
+      in
+      streams := List.init 16 make;
+      kept := reset_and_reuse () :: !kept);
+    let stream = List.hd !streams in
+    streams := List.tl !streams;
+    stream
+  in
+  at_each_allocation (fun n ->
+      let stream, ptr = next () in
+      let action () = Stream.mem_free stream ptr in
+      let reached, () = at_allocation n action (fun () -> Stream.destroy stream) in
+      Stream.mem_free stream ptr;
+      expect "the memory is not marked as freed" (Deviceptr.is_freed ptr);
+      reached);
+  List.iter (fun (stream, ptr) -> Stream.mem_free stream ptr) !streams;
+  expect_no_leak ();
+  ignore (Sys.opaque_identity !kept)
+
 (* The driver's reset waits for a running kernel. Finalizers that start meanwhile, in another
    thread, wait for the outcome of the reset: the kernel may still use what they would free. *)
 let finalizers_during_reset () =
@@ -718,6 +746,7 @@ let cases =
     ("reset in Stream.destroy", clean_up_interrupted stream_with_event);
     ("reset in Stream.mem_free", clean_up_interrupted default_stream_memory);
     ("Stream.destroy in Stream.mem_free", destroy_in_free);
+    ("Stream.mem_free in Stream.destroy after a reset", free_in_destroy);
     ("finalizers during the reset", finalizers_during_reset);
     ("values of a created context", created_context);
   ]
