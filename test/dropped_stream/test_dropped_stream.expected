@@ -1,0 +1,31 @@
+both dropped after a launch: PASS
+both dropped without a launch: PASS
+stream dropped before its allocation: PASS
+collected without a current context: PASS
+allocation dropped after destroy: PASS
+allocation dropped after synchronize: PASS
+explicit free, then both dropped: PASS
+explicit free before destroy: PASS
+explicit free after destroy: PASS
+event dropped with both: PASS
+event kept when both are dropped: PASS
+allocation dropped, stream kept: PASS
+allocation dropped during destroy: PASS
+cu_stream_get_id on the last use of a stream: PASS
+cu_stream_get_ctx on the last use of a stream: PASS
+cu_stream_query on the last use of a stream: PASS
+cu_memset_d8_async on the last use of a stream: PASS
+cu_memset_d16_async on the last use of a stream: PASS
+cu_memset_d32_async on the last use of a stream: PASS
+cu_memcpy_H_to_D_async on the last use of a stream: PASS
+cu_memcpy_D_to_H_async on the last use of a stream: PASS
+cu_memcpy_D_to_D_async on the last use of a stream: PASS
+cu_event_record_with_flags on the last use of a stream: PASS
+cu_stream_wait_event on the last use of a stream: PASS
+cu_mem_free_async on the last use of a stream: PASS
+cu_event_query on the last use of a stream: PASS
+cu_event_query on the last use of an event: PASS
+cu_stream_wait_event on the last use of an event: PASS
+allocation dropped after a refused synchronization: PASS
+allocation dropped during a refused synchronization: PASS
+explicit free during a refused synchronization: PASS

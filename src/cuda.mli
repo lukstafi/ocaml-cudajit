@@ -871,7 +871,12 @@ module Stream : sig
 
       The pointer is finalized using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga41acf4131f672a2a75cd93d3241f10cf}
-       cuMemFreeAsync}.
+       cuMemFreeAsync}, or [cuMemFree] once the stream is destroyed. If the stream's destruction
+      could not synchronize it, the finalizer does not free the memory, since the device may still
+      be using it.
+
+      The allocation does not keep the stream alive. A stream dropped after a launch is finalized,
+      which synchronizes it and lets go of the launch's arguments, to be collected in turn.
 
       If {!cuda_call_hook} raises after the allocation, the memory is freed immediately as by
       {!mem_free}, so also when the hook has destroyed the stream. If the driver refuses that free,
@@ -887,7 +892,10 @@ module Stream : sig
       instead freed with
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
        cuMemFree} once the stream has been drained: immediately if it already has been, otherwise by
-      {!destroy} after its synchronization.
+      {!destroy} after its synchronization. If the driver refuses that synchronization, {!destroy}
+      raises its error, leaving the pointer unfreed and {!Deviceptr.is_freed} false. Freeing it is
+      then up to the caller, who must know that the device is done with it: [mem_free] calls
+      [cuMemFree] at once.
 
       All three paths follow the retry and concurrency rules of {!Deviceptr.mem_free}. A successful
       enqueue leaves {!Deviceptr.is_freed} true. A deferred free keeps the flag set until the driver
@@ -1055,8 +1063,9 @@ module Stream : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga244c8833de4596bcd31a06cdf21ee758}
        cuStreamDestroy}. It attempts every step even after an error, then re-raises the first
       exception with its backtrace and discards later exceptions. A driver error status from
-      synchronization alone is ignored. Exceptions from {!cuda_call_hook} count even there. Each
-      successfully destroyed event is marked released before its hook runs.
+      synchronization alone is ignored, unless a deferred {!mem_free} depended on it. Exceptions
+      from {!cuda_call_hook} count even there. Each successfully destroyed event is marked released
+      before its hook runs.
 
       Only the first call does anything, even if it raises. It is safe to race with the stream's
       finalizer, which suppresses all exceptions. Call {!destroy} directly to observe errors. For
@@ -1239,7 +1248,7 @@ module Delimited_event : sig
       creation, and gets released (using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
        cuEventDestroy}) when either it or its owner are synchronized (or if neither happens, when it
-      is garbage-collected). *)
+      is garbage-collected). It keeps its owner alive until it is released. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 

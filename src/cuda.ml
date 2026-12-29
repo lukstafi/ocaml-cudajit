@@ -1256,9 +1256,16 @@ let sexp_of_cu_event (event : cu_event) = sexp_of_voidp @@ Ctypes.to_voidp event
 
 type bigstring = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
 type lifetime = Remember : 'a -> lifetime
-type delimited_event = { event : cu_event; mutable is_released : bool }
 
-let sexp_of_delimited_event { event; is_released } =
+type delimited_event = {
+  event : cu_event;
+  mutable is_released : bool;
+  mutable owner : lifetime option;
+      (* The stream the event was recorded on, until the event is released: that stream's finalizer
+         destroys [event], which must not happen during a driver call on an event the user kept. *)
+}
+
+let sexp_of_delimited_event { event; is_released; owner = _ } =
   Sexplib0.Sexp.List
     [
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "event"; sexp_of_cu_event event ];
@@ -1267,6 +1274,29 @@ let sexp_of_delimited_event { event; is_released } =
 
 let destroy_event event = check "cu_event_destroy" @@ Cuda.cu_event_destroy event
 let sexp_of_cu_stream (cu_stream : cu_stream) = sexp_of_voidp @@ Ctypes.to_voidp cu_stream
+
+type deferred_frees =
+  | Deferred of deviceptr list
+    (* The wrappers whose free found the gate closed, kept alive until the driver decides: if it
+       refuses, their finalizers can still retry. *)
+  | Drained (* [Stream.destroy] saw the stream's work complete. *)
+  | Undrained (* [Stream.destroy] could not synchronize: the device may still be working. *)
+
+(* What freeing an allocation needs to know about its stream. It is apart from [stream] because the
+   finalizer of an allocation must not hold the stream: a launch makes the stream hold the
+   allocation, and neither would ever be collected. *)
+type free_gate = {
+  async_frees : int Atomic.t;
+      (* The gate [Stream.mem_free] passes to enqueue [cuMemFreeAsync] on the stream's handle: the
+         number of such calls in flight, or [-1] once [Stream.destroy] has closed it. [destroy]
+         closes it (from [0]) before it drains and destroys the handle, so no async free can reach a
+         dead handle: a free that finds the gate closed is deferred instead. *)
+  deferred_frees : deferred_frees Atomic.t;
+      (* [Stream.destroy] takes the list after synchronization, leaving its outcome for later
+         frees. *)
+}
+
+let open_gate () = { async_frees = Atomic.make 0; deferred_frees = Atomic.make (Deferred []) }
 
 type stream = {
   mutable args_lifetimes : (lifetime list[@sexp.opaque]);
@@ -1283,15 +1313,7 @@ type stream = {
   destroyed : atomic_bool;
       (* Set exactly once, by whichever of [Stream.destroy] or the GC finalizer gets there first. It
          is set BEFORE the stream is drained: it means "destruction has started". *)
-  async_frees : int Atomic.t;
-      (* The gate [Stream.mem_free] passes to enqueue [cuMemFreeAsync] on this handle: the number of
-         such calls in flight, or [-1] once [Stream.destroy] has closed it. [destroy] closes it
-         (from [0]) before it drains and destroys the handle, so no async free can reach a dead
-         handle: a free that finds the gate closed is deferred instead. *)
-  deferred_frees : deviceptr list option Atomic.t;
-      (* Keep the wrappers whose [Stream.mem_free] found the gate closed alive until the driver
-         decides: if it refuses, their finalizers can still retry. [Stream.destroy] takes the list
-         after synchronization, setting it to [None] so later frees go straight to [cuMemFree]. *)
+  gate : free_gate;
 }
 
 let sexp_of_stream
@@ -1302,8 +1324,7 @@ let sexp_of_stream
       keep_ctx_alive = _;
       capture_baseline = _;
       destroyed;
-      async_frees = _;
-      deferred_frees = _;
+      gate = _;
     } =
   Sexplib0.Sexp.List
     [
@@ -1314,16 +1335,24 @@ let sexp_of_stream
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "destroyed"; sexp_of_atomic_bool destroyed ];
     ]
 
-(* The raw handle of a stream that has not been destroyed: passing a destroyed handle to the driver
-   is undefined behavior (the handle value may have been reused for a new stream). *)
-let live_stream ~func stream =
+let keep_alive value = ignore (Sys.opaque_identity value)
+
+(* Makes a driver call on the raw handle of a stream that has not been destroyed: passing a
+   destroyed handle to the driver is undefined behavior (the handle value may have been reused for a
+   new stream). The stream stays reachable until the call returns, so its finalizer cannot destroy
+   the handle on the caller's last use. A live allocation of the stream does not prevent that. *)
+let with_live_stream ~func stream call =
   check_freed ~func [ ("stream", stream.destroyed) ];
-  stream.stream
+  let status = call stream.stream in
+  keep_alive stream;
+  status
 
 let get_stream_context stream =
   let open Ctypes in
   let ctx = allocate_n cu_context ~count:1 in
-  check "cu_stream_get_ctx" @@ Cuda.cu_stream_get_ctx stream.stream ctx;
+  let status = Cuda.cu_stream_get_ctx stream.stream ctx in
+  keep_alive stream;
+  check "cu_stream_get_ctx" status;
   !@ctx
 
 let set_current_context ctx = check "cu_ctx_set_current" @@ Cuda.cu_ctx_set_current ctx
@@ -1345,7 +1374,9 @@ let release_event event =
     (* A hook may release this event reentrantly during stream destruction. Publish success before
        the hook can raise and leave the outer cleanup to destroy a dead handle. *)
     let status = Cuda.cu_event_destroy event.event in
-    if is_success status then event.is_released <- true;
+    if is_success status then (
+      event.is_released <- true;
+      event.owner <- None);
     check "cu_event_destroy" status)
 
 let release_stream ?(attempt = fun f -> f ()) stream =
@@ -1370,8 +1401,7 @@ let no_stream =
     keep_ctx_alive = None;
     capture_baseline = None;
     destroyed = Atomic.make false;
-    async_frees = Atomic.make 0;
-    deferred_frees = Atomic.make (Some []);
+    gate = open_gate ();
   }
 
 (* Contexts created by this library are destroyed by a [Gc.finalise] finalizer attached to the
@@ -2350,67 +2380,94 @@ module Stream = struct
 
   let sexp_of_t = sexp_of_stream
 
-  let mem_free stream (Deviceptr { ptr; freed } as allocation) =
+  (* Frees a stream's allocation, for [mem_free] or for its finalizer. OCaml promises no order
+     between that finalizer and the stream's own, which runs [destroy], and the device may still be
+     using the memory. The rule below quotes the CUDA driver API documentation of each call.
+
+     While the gate is open, [cuMemFreeAsync] "inserts a free operation into" the stream, so the
+     memory is released after the work queued there before.
+
+     Once the gate is closed the handle must not reach the driver, which leaves [cuMemFree]. It
+     "will not perform any" implicit synchronization for memory from [cuMemAllocAsync]: "callers
+     must ensure that all accesses to these pointer have completed". [destroy] ensures that by a
+     [cuStreamSynchronize] that succeeded. Until its outcome is known, the free is left to
+     [destroy].
+
+     If that synchronization failed, nothing tells when the memory is idle, so a finalizer never
+     frees it. An explicit [mem_free] afterwards is the caller's decision. *)
+  let free_ordered ~finalizer handle gate (Deviceptr { ptr; freed } as allocation) =
     if Atomic.compare_and_set freed false true then
       (* Enter the gate (see [async_frees]) or find it closed. Checking [destroyed] instead would
          race: a free could see the stream live, then call [cuMemFreeAsync] after [destroy] on
          another domain has destroyed the handle. *)
       let rec enter () =
-        let n = Atomic.get stream.async_frees in
+        let n = Atomic.get gate.async_frees in
         if n < 0 then false
-        else if Atomic.compare_and_set stream.async_frees n (n + 1) then true
+        else if Atomic.compare_and_set gate.async_frees n (n + 1) then true
         else enter ()
       in
       if enter () then (
         (* Only the driver call is inside the gate: [check] runs the user's [cuda_call_hook], which
            could call [destroy] on this stream and would then wait on the gate forever. *)
-        match Cuda.cu_mem_free_async ptr stream.stream with
+        match Cuda.cu_mem_free_async ptr handle with
         | status ->
-            Atomic.decr stream.async_frees;
+            Atomic.decr gate.async_frees;
             Deviceptr.check_free allocation "cu_mem_free_async" status
         | exception e ->
-            Atomic.decr stream.async_frees;
+            Atomic.decr gate.async_frees;
             raise e)
       else
-        (* The allocation outlives its stream (an eager [destroy], or this is the finalizer of
-           [mem_alloc] running after it). [cuMemFree] does not wait for stream-ordered work, so it
-           is only safe once [destroy] has drained the stream: until then, hand the pointer to
-           [destroy], which frees it after synchronizing. Never wait here: a finalizer can run
-           inside [destroy] itself. *)
+        (* Never wait here for [destroy]: a finalizer can run inside it. *)
         let rec defer () =
-          match Atomic.get stream.deferred_frees with
-          | None -> Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
-          | Some ptrs as old ->
-              if not (Atomic.compare_and_set stream.deferred_frees old (Some (allocation :: ptrs)))
+          match Atomic.get gate.deferred_frees with
+          | Deferred ptrs as old ->
+              if
+                not (Atomic.compare_and_set gate.deferred_frees old (Deferred (allocation :: ptrs)))
               then defer ()
+          | Undrained when finalizer -> Atomic.set freed false
+          | Drained | Undrained ->
+              Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
         in
         defer ()
+
+  let mem_free stream allocation =
+    free_ordered ~finalizer:false stream.stream stream.gate allocation;
+    (* On the caller's last use, a collection inside the gate would otherwise run the stream's
+       finalizer, which would wait on the gate forever. A finalizer needs no such care: finalizers
+       do not interrupt each other. *)
+    keep_alive stream
 
   let mem_alloc stream ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
-    let free =
-      if stream != no_stream then mem_free stream
+    let free, free_dropped =
+      if stream != no_stream then (
+        let { stream = handle; gate; keep_ctx_alive; _ } = stream in
+        ( mem_free stream,
+          fun allocation ->
+            free_ordered ~finalizer:true handle gate allocation;
+            keep_alive keep_ctx_alive ))
       else
         (* [no_stream] stands for the default stream of whichever context is current, and retains no
            context itself. It is never destroyed, so its frees need no gate. *)
         let context, keep_ctx_alive = current_context () in
-        fun (Deviceptr { ptr; freed } as allocation) ->
+        let free (Deviceptr { ptr; freed } as allocation) =
           if Atomic.compare_and_set freed false true then
             release_in_context context "cu_mem_free_async"
               ~refused:(fun () -> Atomic.set freed false)
               (fun () -> Cuda.cu_mem_free_async ptr stream.stream);
-          ignore (Sys.opaque_identity (allocation, keep_ctx_alive))
+          keep_alive (allocation, keep_ctx_alive)
+        in
+        (free, free)
     in
     let status =
-      Cuda.cu_mem_alloc_async deviceptr
-        (Unsigned.Size_t.of_int size_in_bytes)
-        (live_stream ~func:"Stream.mem_alloc" stream)
+      with_live_stream ~func:"Stream.mem_alloc" stream
+      @@ Cuda.cu_mem_alloc_async deviceptr (Unsigned.Size_t.of_int size_in_bytes)
     in
     let own () =
       let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
-      (* The closure retains the owning context, directly or through [stream]. *)
-      Gc.finalise (finalize free) result;
+      (* The closure retains the owning context, but not [stream]: see [free_gate]. *)
+      Gc.finalise (finalize free_dropped) result;
       result
     in
     (* The hook can destroy [stream]. [mem_free] then frees without the dead handle. The wrapper's
@@ -2421,9 +2478,8 @@ module Stream = struct
       ~size_in_bytes stream =
     check_freed ~func:"Stream.memcpy_H_to_D" [ ("dst", freed) ];
     check "cu_memcpy_H_to_D_async"
-    @@ Cuda.cu_memcpy_H_to_D_async dst src
-         (Unsigned.Size_t.of_int size_in_bytes)
-         (live_stream ~func:"Stream.memcpy_H_to_D_unsafe" stream)
+    @@ with_live_stream ~func:"Stream.memcpy_H_to_D_unsafe" stream
+    @@ Cuda.cu_memcpy_H_to_D_async dst src (Unsigned.Size_t.of_int size_in_bytes)
 
   let memcpy_H_to_D ?host_offset ?length ?dst_offset ~dst ~src =
     memcpy_H_to_D_impl ?host_offset ?length ?dst_offset ~dst ~src memcpy_H_to_D_unsafe
@@ -2466,12 +2522,17 @@ module Stream = struct
   let no_stream = no_stream
 
   let total_unreleased_unfinished_delimited_events stream =
-    List.fold_left
-      (fun (tot, unr, unf) e ->
-        ( tot + 1,
-          (if not e.is_released then unr + 1 else unr),
-          if (not e.is_released) && query_event e.event then unf + 1 else unf ))
-      (0, 0, 0) stream.owned_events
+    let totals =
+      List.fold_left
+        (fun (tot, unr, unf) e ->
+          ( tot + 1,
+            (if not e.is_released then unr + 1 else unr),
+            if (not e.is_released) && query_event e.event then unf + 1 else unf ))
+        (0, 0, 0) stream.owned_events
+    in
+    (* The stream's finalizer destroys the events. *)
+    keep_alive stream;
+    totals
 
   let launch_kernel kernel ~grid_dim_x ?(grid_dim_y = 1) ?(grid_dim_z = 1) ~block_dim_x
       ?(block_dim_y = 1) ?(block_dim_z = 1) ~shared_mem_bytes stream kernel_params =
@@ -2501,11 +2562,11 @@ module Stream = struct
     in
     let c_kernel_params = c_params |> CArray.of_list (p void) in
     check "cu_launch_kernel"
-    @@ Cuda.cu_launch_kernel kernel.Module.func (i2u grid_dim_x) (i2u grid_dim_y) (i2u grid_dim_z)
-         (i2u block_dim_x) (i2u block_dim_y) (i2u block_dim_z) (i2u shared_mem_bytes)
-         (live_stream ~func:"Stream.launch_kernel" stream)
-         (CArray.start c_kernel_params)
-    @@ coerce (p void) (p @@ ptr void) null;
+    @@ with_live_stream ~func:"Stream.launch_kernel" stream (fun handle ->
+        Cuda.cu_launch_kernel kernel.Module.func (i2u grid_dim_x) (i2u grid_dim_y) (i2u grid_dim_z)
+          (i2u block_dim_x) (i2u block_dim_y) (i2u block_dim_z) (i2u shared_mem_bytes) handle
+          (CArray.start c_kernel_params)
+        @@ coerce (p void) (p @@ ptr void) null);
     (* Remembering [kernel] keeps the module (via [keep_module_alive]) from being unloaded both
        during this call -- destructuring the record earlier would let the GC collect it while
        [c_params] is being allocated -- and while the launched kernel is still queued. *)
@@ -2529,10 +2590,9 @@ module Stream = struct
   let attach_mem stream (Deviceptr { ptr; freed }) length flag =
     check_freed ~func:"Stream.attach_mem" [ ("ptr", freed) ];
     check "cu_stream_attach_mem_async"
-    @@ Cuda.cu_stream_attach_mem_async
-         (live_stream ~func:"Stream.attach_mem" stream)
-         ptr (Unsigned.Size_t.of_int length)
-    @@ uint_of_attach_mem flag
+    @@ with_live_stream ~func:"Stream.attach_mem" stream (fun handle ->
+        Cuda.cu_stream_attach_mem_async handle ptr (Unsigned.Size_t.of_int length)
+        @@ uint_of_attach_mem flag)
 
   let uint_of_cu_stream_flags ~non_blocking =
     let open Cuda_ffi.Types_generated in
@@ -2557,7 +2617,7 @@ module Stream = struct
       let rec close_gate () =
         (* No [Domain.cpu_relax]: OCaml 4.14 has no [Domain]. The recursive call is a safepoint, so
            a systhread inside the gate still gets to run. *)
-        if not (Atomic.compare_and_set stream.async_frees 0 (-1)) then close_gate ()
+        if not (Atomic.compare_and_set stream.gate.async_frees 0 (-1)) then close_gate ()
       in
       close_gate ();
       (* Destruction is one-shot. No later call can pick up a skipped cleanup step. *)
@@ -2570,17 +2630,26 @@ module Stream = struct
       (* cuStreamDestroy returns immediately when work is pending, so args_lifetimes must stay alive
          until all queued GPU work completes. Ignore only the synchronization status: the hook
          itself may raise [Cuda_error]. *)
+      let synchronized = ref CUDA_ERROR_UNKNOWN in
       attempt (fun () ->
-          call_hook "cu_stream_synchronize" @@ Cuda.cu_stream_synchronize stream.stream);
-      (* The stream is drained: free the allocations [Stream.mem_free] deferred to us, and close the
-         list so later frees go straight to [cuMemFree]. *)
-      (match Atomic.exchange stream.deferred_frees None with
-      | None -> ()
-      | Some ptrs ->
+          synchronized := Cuda.cu_stream_synchronize stream.stream;
+          call_hook "cu_stream_synchronize" !synchronized);
+      (* Free the allocations deferred to us if the stream is drained, and publish whether it is, so
+         that later frees need not wait for us: see [free_ordered]. *)
+      let drained = is_success !synchronized in
+      let outcome = if drained then Drained else Undrained in
+      (match Atomic.exchange stream.gate.deferred_frees outcome with
+      | Drained | Undrained -> ()
+      | Deferred ptrs ->
           List.iter
-            (fun (Deviceptr { ptr; _ } as allocation) ->
+            (fun (Deviceptr { ptr; freed } as allocation) ->
               attempt (fun () ->
-                  Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr))
+                  if drained then
+                    Deviceptr.check_free allocation "cu_mem_free" @@ Cuda.cu_mem_free ptr
+                  else (
+                    Atomic.set freed false;
+                    raise
+                    @@ Cuda_error { status = !synchronized; message = "cu_stream_synchronize" })))
             ptrs);
       release_stream ~attempt stream;
       attempt (fun () -> check "cu_stream_destroy" @@ Cuda.cu_stream_destroy stream.stream);
@@ -2609,8 +2678,7 @@ module Stream = struct
               keep_ctx_alive;
               capture_baseline = None;
               destroyed = Atomic.make false;
-              async_frees = Atomic.make 0;
-              deferred_frees = Atomic.make (Some []);
+              gate = open_gate ();
             }
           in
           Stdlib.Gc.finalise (finalize destroy) owner;
@@ -2620,17 +2688,18 @@ module Stream = struct
     stream
 
   let get_context stream =
-    ignore (live_stream ~func:"Stream.get_context" stream : cu_stream);
+    check_freed ~func:"Stream.get_context" [ ("stream", stream.destroyed) ];
     get_stream_context stream
 
   let get_id stream =
     let open Ctypes in
     let id = allocate ullong Unsigned.ULLong.zero in
-    check "cu_stream_get_id" @@ Cuda.cu_stream_get_id (live_stream ~func:"Stream.get_id" stream) id;
+    check "cu_stream_get_id"
+    @@ with_live_stream ~func:"Stream.get_id" stream (fun handle -> Cuda.cu_stream_get_id handle id);
     Unsigned.UInt64.of_int64 @@ Unsigned.ULLong.to_int64 !@id
 
   let is_ready stream =
-    match Cuda.cu_stream_query (live_stream ~func:"Stream.is_ready" stream) with
+    match with_live_stream ~func:"Stream.is_ready" stream Cuda.cu_stream_query with
     | CUDA_ERROR_NOT_READY ->
         check "cu_stream_query" CUDA_SUCCESS;
         false
@@ -2642,16 +2711,15 @@ module Stream = struct
 
   let synchronize stream =
     check "cu_stream_synchronize"
-    @@ Cuda.cu_stream_synchronize (live_stream ~func:"Stream.synchronize" stream);
+    @@ with_live_stream ~func:"Stream.synchronize" stream Cuda.cu_stream_synchronize;
     release_stream stream
 
   let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed })
       ~size_in_bytes stream =
     check_freed ~func:"Stream.memcpy_D_to_H" [ ("src", freed) ];
     check "cu_memcpy_D_to_H_async"
-    @@ Cuda.cu_memcpy_D_to_H_async dst src
-         (Unsigned.Size_t.of_int size_in_bytes)
-         (live_stream ~func:"Stream.memcpy_D_to_H_unsafe" stream)
+    @@ with_live_stream ~func:"Stream.memcpy_D_to_H_unsafe" stream
+    @@ Cuda.cu_memcpy_D_to_H_async dst src (Unsigned.Size_t.of_int size_in_bytes)
 
   let memcpy_D_to_H ?host_offset ?length ?src_offset ~dst ~src =
     memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_unsafe
@@ -2664,9 +2732,8 @@ module Stream = struct
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
     let src = Unsigned.UInt64.add src (Unsigned.UInt64.of_int src_offset) in
     check "cu_memcpy_D_to_D_async"
-    @@ Cuda.cu_memcpy_D_to_D_async dst src
-         (Unsigned.Size_t.of_int size_in_bytes)
-         (live_stream ~func:"Stream.memcpy_D_to_D" stream)
+    @@ with_live_stream ~func:"Stream.memcpy_D_to_D" stream
+    @@ Cuda.cu_memcpy_D_to_D_async dst src (Unsigned.Size_t.of_int size_in_bytes)
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
@@ -2677,30 +2744,29 @@ module Stream = struct
     let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
     let src = Unsigned.UInt64.add src (Unsigned.UInt64.of_int src_offset) in
     check "cu_memcpy_peer_async"
-    @@ Cuda.cu_memcpy_peer_async dst dst_ctx src src_ctx
-         (Unsigned.Size_t.of_int size_in_bytes)
-         (live_stream ~func:"Stream.memcpy_peer" stream)
+    @@ with_live_stream ~func:"Stream.memcpy_peer" stream
+    @@ Cuda.cu_memcpy_peer_async dst dst_ctx src src_ctx (Unsigned.Size_t.of_int size_in_bytes)
 
   let memset_d8 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length stream =
     check_freed ~func:"Stream.memset_d8" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d8_async"
+    @@ with_live_stream ~func:"Stream.memset_d8" stream
     @@ Cuda.cu_memset_d8_async ptr v (Unsigned.Size_t.of_int length)
-         (live_stream ~func:"Stream.memset_d8" stream)
 
   let memset_d16 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length stream =
     check_freed ~func:"Stream.memset_d16" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d16_async"
+    @@ with_live_stream ~func:"Stream.memset_d16" stream
     @@ Cuda.cu_memset_d16_async ptr v (Unsigned.Size_t.of_int length)
-         (live_stream ~func:"Stream.memset_d16" stream)
 
   let memset_d32 ?(offset = 0) (Deviceptr { ptr; freed }) v ~length stream =
     check_freed ~func:"Stream.memset_d32" [ ("ptr", freed) ];
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
     check "cu_memset_d32_async"
+    @@ with_live_stream ~func:"Stream.memset_d32" stream
     @@ Cuda.cu_memset_d32_async ptr v (Unsigned.Size_t.of_int length)
-         (live_stream ~func:"Stream.memset_d32" stream)
 end
 
 module Mem_pool = struct
@@ -2817,7 +2883,8 @@ module Event = struct
       @@ if external_ then cu_event_record_external else cu_event_record_default
     in
     check "cu_event_record_with_flags"
-    @@ Cuda.cu_event_record_with_flags event (live_stream ~func:"Event.record" stream) flags
+    @@ with_live_stream ~func:"Event.record" stream (fun handle ->
+        Cuda.cu_event_record_with_flags event handle flags)
 
   let synchronize event = check "cu_event_synchronize" @@ Cuda.cu_event_synchronize event
 
@@ -2827,14 +2894,22 @@ module Event = struct
       Unsigned.UInt.of_int64 @@ if external_ then cu_event_wait_external else cu_event_wait_default
     in
     check "cu_stream_wait_event"
-    @@ Cuda.cu_stream_wait_event (live_stream ~func:"Event.wait" stream) event flags
+    @@ with_live_stream ~func:"Event.wait" stream (fun handle ->
+        Cuda.cu_stream_wait_event handle event flags)
 end
 
 module Delimited_event = struct
   type t = delimited_event
 
   let sexp_of_t = sexp_of_delimited_event
-  let query event = if event.is_released then true else Event.query event.event
+
+  let query event =
+    event.is_released
+    ||
+    let finished = Event.query event.event in
+    (* The event keeps its stream alive, whose finalizer would destroy it. *)
+    keep_alive event;
+    finished
 
   let record ?blocking_sync ?interprocess ?external_ stream =
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
@@ -2842,7 +2917,7 @@ module Delimited_event = struct
         Event.record ?external_ event stream;
         (* The recording hook can destroy the stream, which then no longer releases its events. *)
         check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
-        let result = { event; is_released = false } in
+        let result = { event; is_released = false; owner = Some (Remember stream) } in
         stream.owned_events <- result :: stream.owned_events;
         result)
 
@@ -2852,7 +2927,9 @@ module Delimited_event = struct
       release_event event)
 
   let wait ?external_ stream event =
-    if not event.is_released then Event.wait ?external_ stream event.event
+    if not event.is_released then (
+      Event.wait ?external_ stream event.event;
+      keep_alive event)
 
   let is_released event = event.is_released
 end
@@ -2904,9 +2981,8 @@ module Graph = struct
 
   let begin_capture ?(mode = GLOBAL) stream =
     check "cu_stream_begin_capture"
-    @@ Cuda.cu_stream_begin_capture
-         (live_stream ~func:"Graph.begin_capture" stream)
-         (cu_of_capture_mode mode);
+    @@ with_live_stream ~func:"Graph.begin_capture" stream (fun handle ->
+        Cuda.cu_stream_begin_capture handle (cu_of_capture_mode mode));
     stream.capture_baseline <- Some stream.args_lifetimes
 
   let destroy (Graph { graph; destroyed; captured_lifetimes = _ }) =
@@ -2927,7 +3003,10 @@ module Graph = struct
     let captured_lifetimes = lifetimes_since baseline stream.args_lifetimes in
     let keep_ctx_alive = keep_alive_current_context () in
     let graph = allocate_n cu_graph ~count:1 in
-    let status = Cuda.cu_stream_end_capture (live_stream ~func:"Graph.end_capture" stream) graph in
+    let status =
+      with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
+          Cuda.cu_stream_end_capture handle graph)
+    in
     own_created "cu_stream_end_capture" status
       ~release:(fun () -> check "cu_graph_destroy" @@ Cuda.cu_graph_destroy !@graph)
       (fun () ->
@@ -2964,7 +3043,8 @@ module Graph = struct
 
   let launch (Exec { exec; destroyed; captured_lifetimes = _ } as exec_value) stream =
     check_freed ~func:"Graph.launch" [ ("exec", destroyed) ];
-    check "cu_graph_launch" @@ Cuda.cu_graph_launch exec (live_stream ~func:"Graph.launch" stream);
+    check "cu_graph_launch"
+    @@ with_live_stream ~func:"Graph.launch" stream (Cuda.cu_graph_launch exec);
     (* Retaining [exec_value] until the stream synchronizes (mirroring [Stream.launch_kernel]'s
        argument retention) keeps the GC finalizer from destroying the executable graph — and,
        through it, the captured operations' resources — while the launch is still pending. *)
