@@ -83,6 +83,11 @@ let watch value =
   Gc.finalise (fun _ -> collected := true) value;
   collected
 
+let[@inline never] watched_launch stream =
+  let ptr = Deviceptr.mem_alloc ~size_in_bytes in
+  launch (compile ()) stream ptr;
+  watch ptr
+
 let memory () = (Deviceptr.mem_alloc ~size_in_bytes, Deviceptr.mem_free)
 
 (* Runs [f], and [action] at its [n]th allocation, as the hook of an unrelated finalizer could.
@@ -223,12 +228,7 @@ let reused_address ?(explicit = false) make () =
 (* The reset ended the launch, and [no_stream] itself is never cleaned up. *)
 let launch_on_no_stream () =
   let ctx = use_primary () in
-  let[@inline never] launch () =
-    let ptr = Deviceptr.mem_alloc ~size_in_bytes in
-    launch (compile ()) Stream.no_stream ptr;
-    watch ptr
-  in
-  let released = launch () in
+  let released = watched_launch Stream.no_stream in
   collect ();
   expect "released while the launch can be pending" (not !released);
   reset ();
@@ -535,8 +535,8 @@ let exception_in_release release () =
   ignore (Sys.opaque_identity (context, below, caller))
 
 (* Another finalizer raises at each allocation of a reset. If the driver has made the reset, what
-   the launch used is let go of. And the last wrapper of the context still releases it, so the reset
-   has given back its own reference. *)
+   the launches used is let go of. And the last wrapper of the context still releases it, so the
+   reset has given back its own reference. *)
 let exception_in_reset () =
   let ended = ref 0 in
   at_each_allocation (fun n ->
@@ -544,9 +544,10 @@ let exception_in_reset () =
         let ctx = use_primary () in
         let released = undrained_launch () in
         let stream = Stream.create () in
+        let released_too = watched_launch stream in
         let witness = Delimited_event.record stream in
         collect ();
-        expect "the stream was synchronized" (not !released);
+        expect "a stream was synchronized" (not (!released || !released_too));
         let reached =
           match at_allocation n (fun () -> raise Exit) reset with
           | reached, () -> reached
@@ -555,7 +556,7 @@ let exception_in_reset () =
         if Delimited_event.is_released witness then (
           if reached then incr ended;
           collect ();
-          expect "the reset did not let go of the launch's memory" !released)
+          expect "the reset did not let go of a launch's memory" (!released && !released_too))
         else reset ();
         ignore (Sys.opaque_identity (ctx, stream));
         reached
@@ -951,8 +952,11 @@ let created_context () =
         @ in_context "cu_event_destroy" @ [ "cu_stream_destroy" ] );
     ]
   in
+  let released = watched_launch Stream.no_stream in
   collect ();
   let again = reset_and_reuse () in
+  collect ();
+  expect "the reset let go of a launch in another context" (not !released);
   List.iter (fun (drop, expected) -> expect_calls expected drop) cases;
   ignore (Sys.opaque_identity (ctx, created, again))
 
