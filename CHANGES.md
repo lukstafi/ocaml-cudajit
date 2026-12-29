@@ -12,6 +12,10 @@
   longer makes these constructors retain the wrong context or drop the captured
   resources.
 
+- Memory from `Stream.mem_alloc` on `Stream.no_stream` retains its context, and
+  its finalizer frees on that context's default stream. It used the default
+  stream of whichever context was current when the finalizer ran.
+
 - Failed `Stream.create` calls leave the live stream count unchanged. If the hook
   raises after creation succeeds, the stream is immediately submitted for
   destruction and the original exception is preserved.

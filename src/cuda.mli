@@ -868,7 +868,10 @@ module Stream : sig
 
       If {!cuda_call_hook} raises after the allocation, the memory is freed immediately as by
       {!mem_free}, so also when the hook has destroyed the stream. If the driver refuses that free,
-      a finalizer retries it. *)
+      a finalizer retries it.
+
+      An allocation on {!no_stream} retains the context it was made in. That context is made current
+      for the immediate free and for the finalizer's. *)
 
   val mem_free : t -> Deviceptr.t -> unit
   (** See
@@ -1236,7 +1239,8 @@ module Delimited_event : sig
   val record : ?blocking_sync:bool -> ?interprocess:bool -> ?external_:bool -> Stream.t -> t
   (** Combines {!Event.create} and {!Event.record} to create an event owned by the given stream. If
       either step raises after the event was created, the event is destroyed immediately and the
-      stream does not own it. *)
+      stream does not own it. If {!cuda_call_hook} destroys the stream meanwhile, this also applies
+      and {!Use_after_free} is raised. *)
 
   val is_released : t -> bool
   (** Returns true if the delimited event is already released using

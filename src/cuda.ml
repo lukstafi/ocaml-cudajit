@@ -1405,21 +1405,26 @@ let register_context (ctx : cu_context) =
   in
   loop ()
 
-(* The OCaml value carrying the current context's finalizer, if the current context was created by
-   this library and that value is still reachable. Returns [None] for externally-created contexts,
-   and when no context is current. *)
-let keep_alive_current_context () : cu_context option =
+(* The current context, with the OCaml value carrying its finalizer if it was created by this
+   library and that value is still reachable. That value is [None] for externally-created contexts,
+   and when no context is current. Read without the hook, which could change the current context. *)
+let current_context () : cu_context * cu_context option =
   let open Ctypes in
   let ctx = allocate_n cu_context ~count:1 in
-  if is_success @@ Cuda.cu_ctx_get_current ctx then
-    let key = raw_address_of_ptr @@ to_voidp !@ctx in
-    (* The same address can be registered more than once (e.g. two [Context.get_primary] calls for
-       the same device), so skip entries whose weak pointer has been cleared: a dead newer wrapper
-       must not shadow a live older one. *)
-    List.find_map
-      (fun (k, weak) -> if Nativeint.equal k key then Weak.get weak 0 else None)
-      (Atomic.get live_contexts)
-  else None
+  let owner =
+    if is_success @@ Cuda.cu_ctx_get_current ctx then
+      let key = raw_address_of_ptr @@ to_voidp !@ctx in
+      (* The same address can be registered more than once (e.g. two [Context.get_primary] calls for
+         the same device), so skip entries whose weak pointer has been cleared: a dead newer wrapper
+         must not shadow a live older one. *)
+      List.find_map
+        (fun (k, weak) -> if Nativeint.equal k key then Weak.get weak 0 else None)
+        (Atomic.get live_contexts)
+    else None
+  in
+  (!@ctx, owner)
+
+let keep_alive_current_context () = snd (current_context ())
 
 module Context = struct
   type t = cu_context
@@ -1603,6 +1608,15 @@ module Context = struct
     check "cu_ctx_get_limit" @@ Cuda.cu_ctx_get_limit value (cu_of_limit limit);
     Unsigned.Size_t.to_int !@value
 end
+
+(* Runs [cleanup] with [context] current. A raising hook must neither hide a successful push nor
+   skip its matching pop. *)
+let cleanup_in_context context cleanup =
+  let status = Cuda.cu_ctx_push_current context in
+  finalize (check "cu_ctx_push_current") status;
+  if is_success status then (
+    finalize cleanup ();
+    ignore (Context.pop_current () : cu_context))
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
 
@@ -2121,22 +2135,18 @@ module Module = struct
            options
     in
     let c_options = CArray.of_list Cuda_ffi.Types_generated.cu_jit_option option_keys in
-    let context = Context.get_current () in
-    let keep_ctx_alive = keep_alive_current_context () in
-    let unload cu_mod =
-      (* A raising hook must neither hide a successful push nor skip its matching pop. *)
-      let status = Cuda.cu_ctx_push_current context in
-      finalize (check "cu_ctx_push_current") status;
-      if is_success status then (
-        finalize (fun m -> check "cu_module_unload" @@ Cuda.cu_module_unload m) cu_mod;
-        ignore (Context.pop_current () : cu_context))
-    in
     (* Whether to retry is the driver's decision: the hook can raise the same exception. *)
     let version_refused = ref false in
     let load () =
       (* The driver can overwrite in/out slots such as log capacities. Each attempt needs the
          original values. *)
       let c_values = CArray.of_list (ptr void) option_values in
+      (* Read for each attempt: the hook of a refused one can have changed the current context. *)
+      let context, keep_ctx_alive = current_context () in
+      let unload cu_mod =
+        cleanup_in_context context (fun () ->
+            check "cu_module_unload" @@ Cuda.cu_module_unload cu_mod)
+      in
       let status =
         Cuda.cu_module_load_data_ex cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
           (CArray.start c_options) (CArray.start c_values)
@@ -2360,6 +2370,17 @@ module Stream = struct
   let mem_alloc stream ~size_in_bytes =
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
+    let free =
+      if stream != no_stream then mem_free stream
+      else
+        (* [no_stream] stands for the default stream of whichever context is current, and retains no
+           context itself. *)
+        let context, keep_ctx_alive = current_context () in
+        fun allocation ->
+          if not (Deviceptr.is_freed allocation) then
+            cleanup_in_context context (fun () -> mem_free stream allocation);
+          ignore (Sys.opaque_identity keep_ctx_alive)
+    in
     let status =
       Cuda.cu_mem_alloc_async deviceptr
         (Unsigned.Size_t.of_int size_in_bytes)
@@ -2367,13 +2388,13 @@ module Stream = struct
     in
     let own () =
       let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false } in
-      (* The closure retains [stream], which retains the owning context. *)
-      Gc.finalise (finalize (mem_free stream)) result;
+      (* The closure retains the owning context, directly or through [stream]. *)
+      Gc.finalise (finalize free) result;
       result
     in
     (* The hook can destroy [stream]. [mem_free] then frees without the dead handle. The wrapper's
        finalizer retries a free that the driver refuses. *)
-    own_created "cu_mem_alloc_async" status ~release:(fun () -> mem_free stream (own ())) own
+    own_created "cu_mem_alloc_async" status ~release:(fun () -> free (own ())) own
 
   let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed }) ~(src : unit Ctypes.ptr)
       ~size_in_bytes stream =
@@ -2798,6 +2819,8 @@ module Delimited_event = struct
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
     Event.create_event ?blocking_sync ~enable_timing:false ?interprocess (fun event ->
         Event.record ?external_ event stream;
+        (* The recording hook can destroy the stream, which then no longer releases its events. *)
+        check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
         let result = { event; is_released = false } in
         stream.owned_events <- result :: stream.owned_events;
         result)
