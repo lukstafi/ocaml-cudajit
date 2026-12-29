@@ -843,6 +843,32 @@ let created_context () =
   List.iter (fun (drop, expected) -> expect_calls expected drop) cases;
   ignore (Sys.opaque_identity (ctx, created, again))
 
+(* [run] returns the exit status of a case. What passed is not listed, so that the expected output
+   does not depend on the version. *)
+let suite run cases =
+  let passes (name, _) =
+    match run name with
+    | 0 -> true
+    | 4 ->
+        Printf.eprintf "%s: NOT TESTED\n%!" name;
+        false
+    | 5 ->
+        Printf.eprintf "%s: SKIPPED\n%!" name;
+        true
+    | status ->
+        Printf.eprintf "%s: FAIL, exit status %d\n%!" name status;
+        false
+  in
+  (* All of them run, also after a failure. *)
+  if List.for_all Fun.id (List.map passes cases) then
+    print_endline "Every case that this version of OCaml can run passed."
+  else exit 1
+
+let case_without_status () =
+  match suite (fun _ -> raise Exit) [ ("no status", ()) ] with
+  | () -> failwith "the suite reports success"
+  | exception Exit -> ()
+
 let cases =
   [
     ("event finalized", cleaned_up event);
@@ -901,6 +927,7 @@ let cases =
       context_made_in_constructor (fun () -> Context.get_primary (Lazy.force device)) );
     ("registered host memory", host_memory);
     ("values of a created context", created_context);
+    ("a case that raises before it returns a status", case_without_status);
   ]
   @ interrupted
 
@@ -924,26 +951,8 @@ let () =
           prerr_endline ("Skipped: " ^ why);
           exit 5)
   | _ ->
-      let run (name, _) = Sys.command (Filename.quote_command Sys.executable_name [ name ]) in
-      (* The cases mostly wait for the driver. *)
-      let statuses = Array.make (List.length cases) 0 and next = Atomic.make 0 in
-      let rec work () =
-        (* The longest cases are the last ones. *)
-        let i = Array.length statuses - 1 - Atomic.fetch_and_add next 1 in
-        if i >= 0 then (
-          statuses.(i) <- run (List.nth cases i);
-          work ())
-      in
-      List.iter Thread.join (List.init 4 (fun _ -> Thread.create work ()));
-      (* What passed is not listed, so that the expected output does not depend on the version. *)
-      let report i (name, _) =
-        match statuses.(i) with
-        | 0 -> ()
-        | 4 -> Printf.eprintf "%s: NOT TESTED\n" name
-        | 5 -> Printf.eprintf "%s: SKIPPED\n" name
-        | status -> Printf.eprintf "%s: FAIL, exit status %d\n" name status
-      in
-      List.iteri report cases;
-      if Array.for_all (fun status -> status = 0 || status = 5) statuses then
-        print_endline "Every case that this version of OCaml can run passed."
-      else exit 1
+      (* A second case of the same name would never run. *)
+      let names = List.map fst cases in
+      expect "two cases have the same name"
+        (List.compare_lengths (List.sort_uniq compare names) names = 0);
+      suite (fun name -> Sys.command (Filename.quote_command Sys.executable_name [ name ])) cases
