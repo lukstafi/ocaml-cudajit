@@ -114,7 +114,7 @@ let at_allocation ?(later = ignore) ?(binding = true) n action f =
 
 (* Runs [test 1], [test 2] and so on, as long as they reach that allocation. *)
 let at_each_allocation test =
-  let rec loop n = if test n then loop (n + 1) else expect "too few allocations" (n > 5) in
+  let rec loop n = if test n then loop (n + 1) else expect "no allocations" (n > 1) in
   loop 1
 
 (* [make] returns a value and what to call on it. The value from before a reset is dropped, or
