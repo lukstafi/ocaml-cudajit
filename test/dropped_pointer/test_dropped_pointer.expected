@@ -1,0 +1,27 @@
+Stream.memset_d8: PASS
+Stream.memset_d16: PASS
+Stream.memset_d32: PASS
+Stream.memcpy_H_to_D: PASS
+Stream.memcpy_H_to_D at an offset: PASS
+Stream.memcpy_D_to_H: PASS
+Stream.memcpy_D_to_H at an offset: PASS
+Stream.memcpy_D_to_D, destination: PASS
+Stream.memcpy_D_to_D, source: PASS
+Stream.memcpy_peer, destination: PASS
+Stream.memcpy_peer, source: PASS
+Stream.attach_mem: PASS
+Stream.launch_kernel: PASS
+Stream.launch_kernel at an offset: PASS
+Deviceptr.memset_d8: PASS
+Deviceptr.memset_d16: PASS
+Deviceptr.memset_d32: PASS
+Deviceptr.memcpy_H_to_D: PASS
+Deviceptr.memcpy_H_to_D at an offset: PASS
+Deviceptr.memcpy_D_to_H: PASS
+Deviceptr.memcpy_D_to_H at an offset: PASS
+Deviceptr.memcpy_D_to_D, destination: PASS
+Deviceptr.memcpy_D_to_D, source: PASS
+Deviceptr.memcpy_peer, destination: PASS
+Deviceptr.memcpy_peer, source: PASS
+Stream.memset_d8 of a global: PASS
+Deviceptr.memset_d8 of a global: PASS

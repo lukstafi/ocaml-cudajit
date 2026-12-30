@@ -1422,7 +1422,23 @@ let sexp_of_stream
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "destroyed"; sexp_of_atomic_bool destroyed ];
     ]
 
+(* To the compiler, flambda included, this is a use of [value] with unknown effects, which it
+   neither removes nor moves before an earlier call. *)
 let keep_alive value = ignore (Sys.opaque_identity value)
+
+(* Makes a driver call on the addresses of device pointers that have not been freed, given with the
+   names of their arguments. They stay reachable until the call returns, so their finalizers cannot
+   free the memory on the caller's last use: at any allocation after an address is read, the driver
+   could otherwise get one that is free, or belongs to another allocation already.
+
+   Every operation on a [deviceptr] goes through this, except for the frees, which mark the pointer
+   first, so that its finalizer does nothing, and [Stream.launch_kernel], which retains its
+   arguments for longer. *)
+let with_live_memory ~func args call =
+  check_freed ~func (List.map (fun (arg, Deviceptr { freed; _ }) -> (arg, freed)) args);
+  let status = call () in
+  keep_alive args;
+  status
 
 (* Makes a driver call on the raw handle of a stream that has not been destroyed: passing a
    destroyed handle to the driver is undefined behavior (the handle value may have been reused for a
@@ -1970,22 +1986,6 @@ let host_ptr_at ~elem_bytes ?(host_offset = 0) arr =
     let base = get_ptr_not_managed ~reftyp:uint8_t arr in
     coerce (ptr uint8_t) (ptr void) (base +@ (host_offset * elem_bytes))
 
-(* Advance a device pointer by a byte [offset] for use at a single copy operation. For a zero
-   [offset] the original [Deviceptr.t] is returned unchanged, so its finalizer-bearing block stays
-   reachable through the copy (this is the path every existing, offset-free call site takes). For a
-   non-zero [offset] the result shares the original allocation's [freed] flag -- so [check_freed]
-   still observes frees -- but carries no finalizer and is never returned to callers: the offset is
-   applied at the copy and does not escape as a public, separately-freeable [Deviceptr.t]. Because
-   that wrapper shares only [freed] (not the owning block), callers must keep the original value
-   alive across the CUDA call; the [memcpy_*_impl] helpers do so for the synchronous path via
-   [Sys.opaque_identity]. This keeps [Deviceptr.t] abstract and owning while letting copies target a
-   slab sub-region. See docs/proposals/device-offset-memcpy.md. *)
-let offset_deviceptr dp offset =
-  if offset = 0 then dp
-  else
-    let (Deviceptr { ptr; freed; origin }) = dp in
-    Deviceptr { ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset); freed; origin }
-
 let memcpy_H_to_D_impl ?host_offset ?length ?(dst_offset = 0) ~dst ~src memcpy =
   let full_size = Bigarray.Genarray.size_in_bytes src in
   let elem_bytes = Bigarray.kind_size_in_bytes @@ Bigarray.Genarray.kind src in
@@ -2007,14 +2007,7 @@ let memcpy_H_to_D_impl ?host_offset ?length ?(dst_offset = 0) ~dst ~src memcpy =
         let host = get_ptr_not_managed ~reftyp:uint8_t src in
         coerce (ptr uint8_t) (ptr void) @@ (host +@ (offset * elem_bytes))
   in
-  let result = memcpy ~dst:(offset_deviceptr dst dst_offset) ~src:host ~size_in_bytes in
-  (* Keep the owning [dst] reachable across the synchronous copy: a non-zero [dst_offset] hands the
-     callback a finalizer-less wrapper that shares only [dst]'s [freed] flag, so without this the GC
-     could finalize and [cuMemFree] the original allocation mid-copy. (The async variant returns a
-     thunk that enqueues later; its caller must keep the allocation live until the stream
-     synchronizes, as for any async device op.) *)
-  ignore (Sys.opaque_identity dst : deviceptr);
-  result
+  memcpy ~dst_offset ~dst ~src:host ~size_in_bytes
 
 let memcpy_D_to_H_impl ?host_offset ?length ?(src_offset = 0) ~dst ~src memcpy =
   let full_size = Bigarray.Genarray.size_in_bytes dst in
@@ -2041,10 +2034,7 @@ let memcpy_D_to_H_impl ?host_offset ?length ?(src_offset = 0) ~dst ~src memcpy =
         let host = host +@ (offset * elem_bytes) in
         coerce (ptr uint8_t) (ptr void) host
   in
-  let result = memcpy ~dst:host ~src:(offset_deviceptr src src_offset) ~size_in_bytes in
-  (* Keep the owning [src] reachable across the synchronous copy; see [memcpy_H_to_D_impl]. *)
-  ignore (Sys.opaque_identity src : deviceptr);
-  result
+  memcpy ~dst:host ~src_offset ~src ~size_in_bytes
 
 let get_size_in_bytes ?kind ?length ?size_in_bytes provenance =
   match (size_in_bytes, kind, length) with
@@ -2123,14 +2113,19 @@ module Deviceptr = struct
     (* The wrapper's finalizer retries a free that the driver refuses. *)
     own_created "cu_mem_alloc" status ~release:(fun () -> mem_free (own ())) own
 
-  let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed; _ }) ~(src : unit Ctypes.ptr)
+  let memcpy_H_to_D_at ~dst_offset ~dst:(Deviceptr { ptr; _ } as dst) ~(src : unit Ctypes.ptr)
       ~size_in_bytes =
-    check_freed ~func:"Deviceptr.memcpy_H_to_D" [ ("dst", freed) ];
-    check "cu_memcpy_H_to_D" @@ Cuda.cu_memcpy_H_to_D dst src
-    @@ Unsigned.Size_t.of_int size_in_bytes
+    check "cu_memcpy_H_to_D"
+    @@ with_live_memory ~func:"Deviceptr.memcpy_H_to_D"
+         [ ("dst", dst) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int dst_offset) in
+           Cuda.cu_memcpy_H_to_D ptr src @@ Unsigned.Size_t.of_int size_in_bytes)
+
+  let memcpy_H_to_D_unsafe = memcpy_H_to_D_at ~dst_offset:0
 
   let memcpy_H_to_D ?host_offset ?length ?dst_offset ~dst ~src () =
-    memcpy_H_to_D_impl ?host_offset ?length ?dst_offset ~dst ~src memcpy_H_to_D_unsafe
+    memcpy_H_to_D_impl ?host_offset ?length ?dst_offset ~dst ~src memcpy_H_to_D_at
 
   let alloc_and_memcpy src =
     let size_in_bytes = Bigarray.Genarray.size_in_bytes src in
@@ -2138,51 +2133,67 @@ module Deviceptr = struct
     memcpy_H_to_D ~dst ~src ();
     dst
 
-  let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed; _ })
+  let memcpy_D_to_H_at ~(dst : unit Ctypes.ptr) ~src_offset ~src:(Deviceptr { ptr; _ } as src)
       ~size_in_bytes =
-    check_freed ~func:"Deviceptr.memcpy_D_to_H" [ ("src", freed) ];
-    check "cu_memcpy_D_to_H" @@ Cuda.cu_memcpy_D_to_H dst src
-    @@ Unsigned.Size_t.of_int size_in_bytes
+    check "cu_memcpy_D_to_H"
+    @@ with_live_memory ~func:"Deviceptr.memcpy_D_to_H"
+         [ ("src", src) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int src_offset) in
+           Cuda.cu_memcpy_D_to_H dst ptr @@ Unsigned.Size_t.of_int size_in_bytes)
+
+  let memcpy_D_to_H_unsafe = memcpy_D_to_H_at ~src_offset:0
 
   let memcpy_D_to_H ?host_offset ?length ?src_offset ~dst ~src () =
-    memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_unsafe
+    memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_at
 
   let memcpy_D_to_D ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ })
-      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) () =
-    check_freed ~func:"Deviceptr.memcpy_D_to_D" [ ("dst", dst_freed); ("src", src_freed) ];
-    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D" in
-    let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
-    let src = Unsigned.UInt64.add src (Unsigned.UInt64.of_int src_offset) in
-    check "cu_memcpy_D_to_D" @@ Cuda.cu_memcpy_D_to_D dst src
-    @@ Unsigned.Size_t.of_int size_in_bytes
+      ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~src:(Deviceptr { ptr = src_ptr; _ } as src) () =
+    check "cu_memcpy_D_to_D"
+    @@ with_live_memory ~func:"Deviceptr.memcpy_D_to_D"
+         [ ("dst", dst); ("src", src) ]
+         (fun () ->
+           let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D" in
+           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+           Cuda.cu_memcpy_D_to_D dst src @@ Unsigned.Size_t.of_int size_in_bytes)
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ }) ~dst_ctx
-      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) ~src_ctx () =
-    check_freed ~func:"Deviceptr.memcpy_peer" [ ("dst", dst_freed); ("src", src_freed) ];
-    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer" in
-    let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
-    let src = Unsigned.UInt64.add src (Unsigned.UInt64.of_int src_offset) in
+      ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~dst_ctx
+      ~src:(Deviceptr { ptr = src_ptr; _ } as src) ~src_ctx () =
     check "cu_memcpy_peer"
-    @@ Cuda.cu_memcpy_peer dst dst_ctx src src_ctx
-    @@ Unsigned.Size_t.of_int size_in_bytes
+    @@ with_live_memory ~func:"Deviceptr.memcpy_peer"
+         [ ("dst", dst); ("src", src) ]
+         (fun () ->
+           let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer" in
+           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+           Cuda.cu_memcpy_peer dst dst_ctx src src_ctx @@ Unsigned.Size_t.of_int size_in_bytes)
 
-  let memset_d8 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length =
-    check_freed ~func:"Deviceptr.memset_d8" [ ("ptr", freed) ];
-    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-    check "cu_memset_d8" @@ Cuda.cu_memset_d8 ptr v @@ Unsigned.Size_t.of_int length
+  let memset_d8 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length =
+    check "cu_memset_d8"
+    @@ with_live_memory ~func:"Deviceptr.memset_d8"
+         [ ("ptr", allocation) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+           Cuda.cu_memset_d8 ptr v @@ Unsigned.Size_t.of_int length)
 
-  let memset_d16 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length =
-    check_freed ~func:"Deviceptr.memset_d16" [ ("ptr", freed) ];
-    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-    check "cu_memset_d16" @@ Cuda.cu_memset_d16 ptr v @@ Unsigned.Size_t.of_int length
+  let memset_d16 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length =
+    check "cu_memset_d16"
+    @@ with_live_memory ~func:"Deviceptr.memset_d16"
+         [ ("ptr", allocation) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+           Cuda.cu_memset_d16 ptr v @@ Unsigned.Size_t.of_int length)
 
-  let memset_d32 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length =
-    check_freed ~func:"Deviceptr.memset_d32" [ ("ptr", freed) ];
-    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-    check "cu_memset_d32" @@ Cuda.cu_memset_d32 ptr v @@ Unsigned.Size_t.of_int length
+  let memset_d32 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length =
+    check "cu_memset_d32"
+    @@ with_live_memory ~func:"Deviceptr.memset_d32"
+         [ ("ptr", allocation) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+           Cuda.cu_memset_d32 ptr v @@ Unsigned.Size_t.of_int length)
 end
 
 module Host_memory = struct
@@ -2621,7 +2632,11 @@ module Module = struct
     let origin = new_origin () in
     check "cu_module_get_global"
     @@ Cuda.cu_module_get_global_in devptr size_in_bytes module_ name origin;
-    (Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin }, !@size_in_bytes)
+    let result = Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin } in
+    (* The memory is the module's. The closure is a GC root until [result] is finalized, so the
+       module cannot be unloaded while the pointer is alive. *)
+    Gc.finalise (fun _ -> keep_alive module_) result;
+    (result, !@size_in_bytes)
 
   type occupancy_flag = DISABLE_CACHING_OVERRIDE
 
@@ -2778,15 +2793,20 @@ module Stream = struct
        finalizer retries a free that the driver refuses. *)
     own_created "cu_mem_alloc_async" status ~release:(fun () -> free (own ())) own
 
-  let memcpy_H_to_D_unsafe ~dst:(Deviceptr { ptr = dst; freed; _ }) ~(src : unit Ctypes.ptr)
+  let memcpy_H_to_D_at ~dst_offset ~dst:(Deviceptr { ptr; _ } as dst) ~(src : unit Ctypes.ptr)
       ~size_in_bytes stream =
-    check_freed ~func:"Stream.memcpy_H_to_D" [ ("dst", freed) ];
     check "cu_memcpy_H_to_D_async"
-    @@ with_live_stream ~func:"Stream.memcpy_H_to_D_unsafe" stream
-    @@ Cuda.cu_memcpy_H_to_D_async dst src (Unsigned.Size_t.of_int size_in_bytes)
+    @@ with_live_memory ~func:"Stream.memcpy_H_to_D"
+         [ ("dst", dst) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int dst_offset) in
+           with_live_stream ~func:"Stream.memcpy_H_to_D_unsafe" stream
+           @@ Cuda.cu_memcpy_H_to_D_async ptr src (Unsigned.Size_t.of_int size_in_bytes))
+
+  let memcpy_H_to_D_unsafe = memcpy_H_to_D_at ~dst_offset:0
 
   let memcpy_H_to_D ?host_offset ?length ?dst_offset ~dst ~src =
-    memcpy_H_to_D_impl ?host_offset ?length ?dst_offset ~dst ~src memcpy_H_to_D_unsafe
+    memcpy_H_to_D_impl ?host_offset ?length ?dst_offset ~dst ~src memcpy_H_to_D_at
 
   type size_t = Unsigned.size_t
 
@@ -2894,12 +2914,14 @@ module Stream = struct
     | HOST -> Unsigned.UInt.of_int64 cu_mem_attach_host
     | SINGLE_stream -> Unsigned.UInt.of_int64 cu_mem_attach_single
 
-  let attach_mem stream (Deviceptr { ptr; freed; _ }) length flag =
-    check_freed ~func:"Stream.attach_mem" [ ("ptr", freed) ];
+  let attach_mem stream (Deviceptr { ptr; _ } as allocation) length flag =
     check "cu_stream_attach_mem_async"
-    @@ with_live_stream ~func:"Stream.attach_mem" stream (fun handle ->
-        Cuda.cu_stream_attach_mem_async handle ptr (Unsigned.Size_t.of_int length)
-        @@ uint_of_attach_mem flag)
+    @@ with_live_memory ~func:"Stream.attach_mem"
+         [ ("ptr", allocation) ]
+         (fun () ->
+           with_live_stream ~func:"Stream.attach_mem" stream (fun handle ->
+               Cuda.cu_stream_attach_mem_async handle ptr (Unsigned.Size_t.of_int length)
+               @@ uint_of_attach_mem flag))
 
   let uint_of_cu_stream_flags ~non_blocking =
     let open Cuda_ffi.Types_generated in
@@ -3044,59 +3066,77 @@ module Stream = struct
     check "cu_stream_synchronize" status;
     release_stream ~completed stream
 
-  let memcpy_D_to_H_unsafe ~(dst : unit Ctypes.ptr) ~src:(Deviceptr { ptr = src; freed; _ })
+  let memcpy_D_to_H_at ~(dst : unit Ctypes.ptr) ~src_offset ~src:(Deviceptr { ptr; _ } as src)
       ~size_in_bytes stream =
-    check_freed ~func:"Stream.memcpy_D_to_H" [ ("src", freed) ];
     check "cu_memcpy_D_to_H_async"
-    @@ with_live_stream ~func:"Stream.memcpy_D_to_H_unsafe" stream
-    @@ Cuda.cu_memcpy_D_to_H_async dst src (Unsigned.Size_t.of_int size_in_bytes)
+    @@ with_live_memory ~func:"Stream.memcpy_D_to_H"
+         [ ("src", src) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int src_offset) in
+           with_live_stream ~func:"Stream.memcpy_D_to_H_unsafe" stream
+           @@ Cuda.cu_memcpy_D_to_H_async dst ptr (Unsigned.Size_t.of_int size_in_bytes))
+
+  let memcpy_D_to_H_unsafe = memcpy_D_to_H_at ~src_offset:0
 
   let memcpy_D_to_H ?host_offset ?length ?src_offset ~dst ~src =
-    memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_unsafe
+    memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_at
 
   let memcpy_D_to_D ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ })
-      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) stream =
-    check_freed ~func:"Stream.memcpy_D_to_D" [ ("dst", dst_freed); ("src", src_freed) ];
-    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D_async" in
-    let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
-    let src = Unsigned.UInt64.add src (Unsigned.UInt64.of_int src_offset) in
+      ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~src:(Deviceptr { ptr = src_ptr; _ } as src)
+      stream =
     check "cu_memcpy_D_to_D_async"
-    @@ with_live_stream ~func:"Stream.memcpy_D_to_D" stream
-    @@ Cuda.cu_memcpy_D_to_D_async dst src (Unsigned.Size_t.of_int size_in_bytes)
+    @@ with_live_memory ~func:"Stream.memcpy_D_to_D"
+         [ ("dst", dst); ("src", src) ]
+         (fun () ->
+           let size_in_bytes =
+             get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D_async"
+           in
+           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+           with_live_stream ~func:"Stream.memcpy_D_to_D" stream
+           @@ Cuda.cu_memcpy_D_to_D_async dst src (Unsigned.Size_t.of_int size_in_bytes))
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
-      ~dst:(Deviceptr { ptr = dst; freed = dst_freed; _ }) ~dst_ctx
-      ~src:(Deviceptr { ptr = src; freed = src_freed; _ }) ~src_ctx stream =
-    check_freed ~func:"Stream.memcpy_peer" [ ("dst", dst_freed); ("src", src_freed) ];
-    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer_async" in
-    let dst = Unsigned.UInt64.add dst (Unsigned.UInt64.of_int dst_offset) in
-    let src = Unsigned.UInt64.add src (Unsigned.UInt64.of_int src_offset) in
+      ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~dst_ctx
+      ~src:(Deviceptr { ptr = src_ptr; _ } as src) ~src_ctx stream =
     check "cu_memcpy_peer_async"
-    @@ with_live_stream ~func:"Stream.memcpy_peer" stream
-    @@ Cuda.cu_memcpy_peer_async dst dst_ctx src src_ctx (Unsigned.Size_t.of_int size_in_bytes)
+    @@ with_live_memory ~func:"Stream.memcpy_peer"
+         [ ("dst", dst); ("src", src) ]
+         (fun () ->
+           let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer_async" in
+           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+           with_live_stream ~func:"Stream.memcpy_peer" stream
+           @@ Cuda.cu_memcpy_peer_async dst dst_ctx src src_ctx
+                (Unsigned.Size_t.of_int size_in_bytes))
 
-  let memset_d8 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length stream =
-    check_freed ~func:"Stream.memset_d8" [ ("ptr", freed) ];
-    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+  let memset_d8 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length stream =
     check "cu_memset_d8_async"
-    @@ with_live_stream ~func:"Stream.memset_d8" stream
-    @@ Cuda.cu_memset_d8_async ptr v (Unsigned.Size_t.of_int length)
+    @@ with_live_memory ~func:"Stream.memset_d8"
+         [ ("ptr", allocation) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+           with_live_stream ~func:"Stream.memset_d8" stream
+           @@ Cuda.cu_memset_d8_async ptr v (Unsigned.Size_t.of_int length))
 
-  let memset_d16 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length stream =
-    check_freed ~func:"Stream.memset_d16" [ ("ptr", freed) ];
-    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+  let memset_d16 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length stream =
     check "cu_memset_d16_async"
-    @@ with_live_stream ~func:"Stream.memset_d16" stream
-    @@ Cuda.cu_memset_d16_async ptr v (Unsigned.Size_t.of_int length)
+    @@ with_live_memory ~func:"Stream.memset_d16"
+         [ ("ptr", allocation) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+           with_live_stream ~func:"Stream.memset_d16" stream
+           @@ Cuda.cu_memset_d16_async ptr v (Unsigned.Size_t.of_int length))
 
-  let memset_d32 ?(offset = 0) (Deviceptr { ptr; freed; _ }) v ~length stream =
-    check_freed ~func:"Stream.memset_d32" [ ("ptr", freed) ];
-    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+  let memset_d32 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length stream =
     check "cu_memset_d32_async"
-    @@ with_live_stream ~func:"Stream.memset_d32" stream
-    @@ Cuda.cu_memset_d32_async ptr v (Unsigned.Size_t.of_int length)
+    @@ with_live_memory ~func:"Stream.memset_d32"
+         [ ("ptr", allocation) ]
+         (fun () ->
+           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+           with_live_stream ~func:"Stream.memset_d32" stream
+           @@ Cuda.cu_memset_d32_async ptr v (Unsigned.Size_t.of_int length))
 end
 
 module Mem_pool = struct
