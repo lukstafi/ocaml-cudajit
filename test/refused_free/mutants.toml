@@ -35,9 +35,13 @@ red = "Deviceptr.mem_free finalizer wait: finalizer raised"
 file = "src/cuda.ml"
 old = '(finalize ~keep:keep_ctx_alive mem_free)'
 new = '''
-(fun allocation ->
-          (try mem_free allocation with Cuda_error _ as exn -> raise exn | _ -> ());
-          keep_alive keep_ctx_alive)'''
+(let rec release allocation =
+           if Atomic.get open_captures = 0 then
+             try mem_free allocation with Cuda_error _ as exn -> raise exn | _ -> ()
+           else Gc.finalise release allocation;
+           keep_alive keep_ctx_alive
+         in
+         release)'''
 
 [[mutant]]
 name = "Default-stream finalizer lets Cuda_error escape"
@@ -49,9 +53,13 @@ let report message =
         try check message status with Cuda_error _ as exn -> raise exn | _ -> ())
   in''' },
   { file = "src/cuda.ml", old = '(finalize ~keep:keep_ctx_alive free_dropped)', new = '''
-(fun allocation ->
-          (try free_dropped allocation with Cuda_error _ as exn -> raise exn | _ -> ());
-          keep_alive keep_ctx_alive)''' },
+(let rec release allocation =
+           if Atomic.get open_captures = 0 then
+             try free_dropped allocation with Cuda_error _ as exn -> raise exn | _ -> ()
+           else Gc.finalise release allocation;
+           keep_alive keep_ctx_alive
+         in
+         release)''' },
 ]
 
 [[mutant]]

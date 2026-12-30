@@ -1,5 +1,6 @@
-(* What the collector finalizes while a graph is captured is released when the last open capture
-   ends, whichever way it ends, and that capture is none the worse for it. *)
+(* What the collector finalizes while a graph is captured is released by the next collection after
+   the last open capture has ended, whichever way it ends, and that capture is none the worse for
+   it. *)
 open Cuda
 
 (* The clean-up calls that the driver accepted or refused since this was last cleared, latest
@@ -60,7 +61,6 @@ let drop_and_collect () =
   values := [];
   collect ()
 
-(* A held value stays reachable, so whether it is finalized shows only afterwards. *)
 let collect_during_capture ?(at_once = []) () =
   drop_and_collect ();
   require
@@ -82,9 +82,9 @@ let refused error f =
       let name = error_name status in
       require (Printf.sprintf "expected %s, got %s" error name) (name = "CUDA_ERROR_" ^ error)
 
-(* Runs [scenario], which drops one value of each kind and ends every capture that it begins, and
-   compares the clean-up calls: those of the values and [own], the scenario's. Several values can be
-   finalized in any order. *)
+(* Runs [scenario], which drops one value of each kind and ends every capture that it begins,
+   collects, and compares the clean-up calls: those of the values and [own], the scenario's. Several
+   values can be finalized in any order. *)
 let run_case ~own kinds scenario =
   values := [];
   collect ();
@@ -93,6 +93,7 @@ let run_case ~own kinds scenario =
   collect ();
   calls := [];
   scenario ();
+  collect ();
   let released = !calls in
   let expected = List.rev (own @ List.concat_map (fun kind -> kind.releases) kinds) in
   let comparable = match kinds with [ _ ] -> Fun.id | _ -> List.sort compare in
@@ -116,23 +117,22 @@ let report label run =
 
 let case label ?(own = []) kinds scenario = report label (fun () -> run_case ~own kinds scenario)
 
-(* Runs [call] with [nested] in a finalizer that a minor collection starts during it, once [offset]
-   more words are allocated. Whether it did. *)
-let with_nested_at offset ~nested call =
-  let inside = ref false and ran = ref false in
-  let[@inline never] arm () =
-    Gc.finalise_last
-      (fun () ->
-        if !inside then (
-          ran := true;
-          nested ()))
-      (ref 0)
-  in
+(* Runs [f] in a finalizer that a minor collection starts once [offset] more words are allocated. *)
+let arm_at offset f =
+  let[@inline never] arm () = Gc.finalise_last f (ref 0) in
   Gc.minor ();
   arm ();
   while Gc.get_minor_free () > offset do
     ignore (Sys.opaque_identity (ref 0))
-  done;
+  done
+
+(* Runs [call] with [nested] in such a finalizer. Whether it ran during the call. *)
+let with_nested_at offset ~nested call =
+  let inside = ref false and ran = ref false in
+  arm_at offset (fun () ->
+      if !inside then (
+        ran := true;
+        nested ()));
   inside := true;
   call ();
   inside := false;
@@ -181,7 +181,7 @@ let () =
   let ctx = Context.get_primary device in
   Context.set_current ctx;
   let ptx =
-    Nvrtc.compile_to_ptx ~cu_src:{|extern "C" __global__ void probe() {}|} ~name:"probe.cu"
+    Nvrtc.compile_to_ptx ~cu_src:{|extern "C" __global__ void probe(int *) {}|} ~name:"probe.cu"
       ~options:[] ~with_debug:false
   in
   let in_its_context call = [ "cu_ctx_push_current"; call; "cu_ctx_pop_current" ] in
@@ -258,6 +258,7 @@ let () =
       Graph.begin_capture other;
       collect_during_capture ();
       end_capture stream;
+      collect ();
       require "released before the second capture ended" (!calls = []);
       end_capture other);
   (* Unlike HIP, CUDA ends the capture with this answer. *)
@@ -273,14 +274,16 @@ let () =
       refused "ILLEGAL_STATE" (fun () -> Graph.begin_capture stream);
       collect_during_capture ();
       end_capture stream;
+      collect ();
       let released = !calls in
       refused "ILLEGAL_STATE" (fun () -> Graph.end_capture stream);
-      (* Neither refusal counts: the next capture holds a release too. *)
+      (* Neither refusal counts: releases wait for the next capture too. *)
       memory.make ();
       Graph.begin_capture stream;
       drop_and_collect ();
       require "released during the next capture" (!calls = released);
       end_capture stream;
+      collect ();
       require "not released after the next capture" (!calls = "cu_mem_free" :: released);
       decr finalized;
       calls := released);
@@ -342,7 +345,7 @@ let () =
         collect_during_capture ();
         end_capture stream)
       else drop_and_collect ());
-  (* The capture is taken off the count once: otherwise the next one does not hold the release. *)
+  (* The capture is taken off the count once: otherwise no release waits for the next one. *)
   let next = new_stream () in
   let current = ref next in
   overlapping "end overlapped by the stream's destruction" memory
@@ -362,8 +365,7 @@ let () =
       Graph.begin_capture next;
       collect_during_capture ();
       end_capture next);
-  (* Destroying a context can pop the context stack of the thread, so it does not move to another
-     one, and CUDA allows it. *)
+  (* CUDA allows this during a capture. *)
   let context =
     {
       make =
@@ -380,11 +382,11 @@ let () =
     }
   in
   let stream = new_stream () in
-  case "contexts are not held" [ context; primary_context ] (fun () ->
+  case "contexts do not wait" [ context; primary_context ] (fun () ->
       Graph.begin_capture stream;
       collect_during_capture ~at_once:[ "cu_ctx_destroy"; "cu_device_primary_ctx_release" ] ();
       end_capture stream);
-  (* A held release retains the context that it needs. *)
+  (* A value that waits retains the context that its release needs. *)
   List.iter
     (fun (label, kind) ->
       let stream = new_stream () in
@@ -407,8 +409,7 @@ let () =
           collect_during_capture ();
           (* The driver can crash on a release after the destruction of its context. *)
           if !problems <> [] then failwith "the capture was not ended";
-          end_capture stream;
-          collect ()))
+          end_capture stream))
     [
       ("a module", module_);
       ("memory", memory);
@@ -426,24 +427,25 @@ let () =
     | () -> require "the hook's exception was lost" false
     | exception Exit -> ()
   in
-  case "hook raised after the begin and after the end" both (fun () ->
+  case "hook raised after the begin and after the end" ~own:[ "cu_graph_destroy" ] both (fun () ->
       lost_in (fun () -> Graph.begin_capture stream);
       collect_during_capture ();
+      (* The other calls of the hook release nothing, not even after the capture. *)
       let hook ~message ~status =
         record_call ~message ~status;
-        raise Exit
+        if message = "cu_stream_end_capture" then (
+          ignore (begins Stream.no_stream);
+          raise Exit)
       in
       (match with_hook hook (fun () -> Graph.end_capture stream) with
       | _ -> require "the hook's exception was lost" false
       | exception Exit -> ());
-      require "the graph was not destroyed first"
-        (match List.rev !calls with "cu_graph_destroy" :: _ -> true | _ -> false);
-      calls := List.filter (( <> ) "cu_graph_destroy") !calls);
-  (* A capture that a held release's hook begins holds the releases after it. *)
+      require "the graph was not destroyed alone" (!calls = [ "cu_graph_destroy" ]));
   let stream = new_stream () in
-  case "a held release begins a capture" both (fun () ->
+  case "a release's hook begins a capture" both (fun () ->
       Graph.begin_capture stream;
       collect_during_capture ();
+      end_capture stream;
       let began = ref false in
       let hook ~message ~status =
         record_call ~message ~status;
@@ -451,20 +453,104 @@ let () =
           began := true;
           Graph.begin_capture stream)
       in
-      with_hook hook (fun () -> ignore (keep_for_good (Graph.end_capture stream)));
-      let released = !calls in
-      require "all was released" (List.length released < 4);
+      with_hook hook collect;
+      require "all was released" (List.length !calls < 4);
       end_capture stream);
+  let stream = new_stream () and other = new_stream () in
+  overlapping "end overlapped by a begin on another stream" module_
+    ~nested:(fun () -> begins other)
+    (fun ~overlap () ->
+      Graph.begin_capture stream;
+      collect_during_capture ();
+      if overlap (fun () -> end_capture stream) then (
+        collect_during_capture ();
+        end_capture other));
+  (* OCaml does not run a finalizer inside another one, so a capture that one begins cannot come
+     between the calls of a release. [arm] makes a collection come there. *)
+  let stream = new_stream () in
+  report "release overlapped by a collection" (fun () ->
+      let minor_collections () = (Gc.quick_stat ()).minor_collections in
+      let overlapped = ref false in
+      for offset = 0 to 40 do
+        let began = ref false and before = ref max_int in
+        let arm _ =
+          before := minor_collections () + 1;
+          arm_at offset (fun () -> if not !began then began := begins stream)
+        in
+        let[@inline never] arm_on_collection () =
+          let value = ref 0 in
+          Gc.finalise arm value;
+          values := Value value :: !values
+        in
+        let make () =
+          (* Values can be finalized in the order of their making or in the reverse one. *)
+          arm_on_collection ();
+          module_.make ();
+          arm_on_collection ()
+        in
+        let hook ~message ~status =
+          if message = "cu_module_unload" && minor_collections () > !before then overlapped := true;
+          record_call ~message ~status
+        in
+        run_case ~own:[]
+          [ { module_ with make } ]
+          (fun () ->
+            with_hook hook drop_and_collect;
+            if !began then end_capture stream)
+      done;
+      require "no collection came during a release" !overlapped);
+  let destroyed_capturing = [ "cu_stream_synchronize refused"; "cu_stream_destroy" ] in
+  (* Another finalizer can make a value reachable again. During a capture it is as good as new. The
+     value is dropped with the others. *)
+  let saved_by_finalizer make =
+    let saved = ref None in
+    let[@inline never] add () =
+      let value = make () in
+      Gc.finalise (fun value -> saved := Some value) value;
+      values := Value value :: !values
+    in
+    add ();
+    saved
+  in
+  let[@inline never] use saved f =
+    match !saved with
+    | None -> require "the value was not saved" false
+    | Some value ->
+        saved := None;
+        f value
+  in
+  let stream = new_stream () in
+  case "a stream saved by a finalizer begins a capture" ~own:destroyed_capturing both (fun () ->
+      let saved = saved_by_finalizer (fun () -> Stream.create ()) in
+      Graph.begin_capture stream;
+      collect_during_capture ();
+      use saved Graph.begin_capture;
+      end_capture stream);
+  let stream = new_stream () in
+  let kernel = keep_for_good (Module.get_function (Module.load_data_ex ptx []) ~name:"probe") in
+  case "memory saved by a finalizer is captured"
+    ~own:[ "cu_stream_synchronize"; "cu_graph_destroy"; "cu_mem_free" ] [] (fun () ->
+      let saved = saved_by_finalizer (fun () -> Deviceptr.mem_alloc ~size_in_bytes) in
+      Graph.begin_capture stream;
+      collect_during_capture ();
+      use saved (fun ptr ->
+          Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
+            [ Stream.Tensor ptr ]);
+      let graph = Graph.end_capture stream in
+      (* Leaves the graph alone to retain what it captured. *)
+      Stream.synchronize stream;
+      collect ();
+      require "freed before the graph" (!calls = [ "cu_stream_synchronize" ]);
+      ignore (Sys.opaque_identity graph));
   let explicit = Deviceptr.mem_alloc ~size_in_bytes in
   let stream = new_stream () in
   case "invalidated capture" ~own:[ "cu_mem_free refused" ] both (fun () ->
       Graph.begin_capture stream;
       collect_during_capture ();
-      (* An explicit free is not held. *)
+      (* An explicit free does not wait. *)
       refused "STREAM_CAPTURE_UNSUPPORTED" (fun () -> Deviceptr.mem_free explicit);
       refused "STREAM_CAPTURE_INVALIDATED" (fun () -> Graph.end_capture stream));
   Deviceptr.mem_free explicit;
-  let destroyed_capturing = [ "cu_stream_synchronize refused"; "cu_stream_destroy" ] in
   let stream = new_stream () in
   case "capturing stream destroyed" ~own:destroyed_capturing both (fun () ->
       Graph.begin_capture stream;
@@ -504,7 +590,7 @@ let () =
       collect_during_capture ();
       Device.primary_ctx_reset device);
   Context.set_current own;
-  (* The process can exit during a capture that holds a release. *)
+  (* The process can exit while a release waits. *)
   report "exit during a capture" (fun () ->
       memory.make ();
       calls := [];

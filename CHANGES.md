@@ -2,9 +2,9 @@
 
 ### Fixed
 
-- What the garbage collector finalizes during a graph capture is released when
-  the last open capture ends. The driver refused most such releases, which leaked
-  the resource and mostly made `Graph.end_capture` fail with
+- While a graph capture is open, finalizers no longer release what the driver
+  refuses to release then. The first garbage collection after the capture does.
+  The refusal leaked the resource, and mostly made `Graph.end_capture` fail with
   `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`. This covers captures begun by
   `Graph.begin_capture`, on any thread and in any mode. Explicit releases are
   unchanged. Memory from `Stream.mem_alloc` that belongs to the graph must be

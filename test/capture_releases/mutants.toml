@@ -9,46 +9,63 @@
 # mean, and what to do when an edit no longer applies.
 
 [[mutant]]
-name = "Nothing is held"
+name = "Nothing waits"
 red = "GLOBAL, module and memory"
 file = "src/cuda.ml"
-old = '''
-if Atomic.get open_captures = 0 then (
-    quietly cleanup value;'''
-new = '''
-if true then (
-    quietly cleanup value;'''
+old = 'if Atomic.get open_captures = 0 || exempt value then'
+new = 'if true || exempt value then'
 
 [[mutant]]
-name = "What is held is never released"
+name = "What waits is never released"
 red = "GLOBAL, module and memory"
 file = "src/cuda.ml"
-old = 'List.iter (fun release -> release ()) @@ List.rev @@ Atomic.exchange held_releases []'
-new = 'ignore (Atomic.exchange held_releases [])'
+old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;'
+new = 'else ignore (finalize ~exempt ~keep cleanup : _ -> unit);'
 
 [[mutant]]
-name = "A held release does not retain its context"
+name = "The wait ends with the next collection"
+red = "GLOBAL, module and memory"
+edits = [
+  { file = "src/cuda.ml", old = 'let rec finalize ?', new = 'let finalize ?' },
+  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else Stdlib.Gc.finalise (quietly cleanup) value;' },
+]
+
+[[mutant]]
+name = "A value that waits does not retain its context"
 red = "the context of a module outlives it"
 edits = [
-  { file = "src/cuda.ml", old = 'let rec finalize ~keep', new = 'let finalize ~keep' },
-  { file = "src/cuda.ml", old = 'add_to held_releases (fun () -> finalize ~keep cleanup value);', new = '''
-let rec release () =
-      if Atomic.get open_captures = 0 then quietly cleanup value
-      else add_to held_releases release
+  { file = "src/cuda.ml", old = 'let rec finalize ?', new = 'let finalize ?' },
+  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = '''
+else
+    let rec later value =
+      if Atomic.get open_captures = 0 || exempt value then quietly cleanup value
+      else Stdlib.Gc.finalise later value
     in
-    release ();''' },
+    Stdlib.Gc.finalise later value;''' },
 ]
 
 [[mutant]]
-name = "A held release ignores a new capture"
-red = "a held release begins a capture"
+name = "The end of a capture runs a queue of releases"
+red = "memory saved by a finalizer is captured"
 edits = [
-  { file = "src/cuda.ml", old = 'let rec finalize ~keep', new = 'let finalize ~keep' },
-  { file = "src/cuda.ml", old = 'add_to held_releases (fun () -> finalize ~keep cleanup value);', new = '''
-add_to held_releases (fun () ->
-        quietly cleanup value;
-        ignore (Sys.opaque_identity keep));''' },
+  { file = "src/cuda.ml", old = 'let rec finalize ?', new = '''
+let queue = ref []
+let finalize ?''' },
+  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else queue := (fun () -> quietly cleanup value) :: !queue;' },
+  { file = "src/cuda.ml", old = 'then Atomic.decr open_captures', new = '''
+then (
+      Atomic.decr open_captures;
+      let releases = !queue in
+      queue := [];
+      List.iter (fun release -> release ()) releases)''' },
 ]
+
+[[mutant]]
+name = "A stream that waits is no longer exempt"
+red = "a stream saved by a finalizer begins a capture"
+file = "src/cuda.ml"
+old = '(finalize ~exempt ~keep cleanup)'
+new = '(finalize ~keep cleanup)'
 
 [[mutant]]
 name = "The end of one capture ends all"
@@ -61,8 +78,8 @@ new = 'then Atomic.set open_captures 0'
 name = "A dropped capturing stream waits for itself"
 red = "only capture's stream collected"
 file = "src/cuda.ml"
-old = 'if Atomic.get stream.captures > 0 then quietly destroy stream'
-new = 'if false then quietly destroy stream'
+old = 'let exempt stream = Atomic.get stream.captures > 0 in'
+new = 'let exempt _ = false in'
 
 [[mutant]]
 name = "A stream's destruction does not end its capture"
@@ -81,15 +98,6 @@ old = '''
 discount_captures stream;
               release stream'''
 new = 'release stream'
-
-[[mutant]]
-name = "A reset leaves the releases waiting"
-red = "primary context reset"
-file = "src/cuda.ml"
-old = '''
-(* The reset can have ended the last capture. *)
-          run_held_releases ())'''
-new = '())'
 
 [[mutant]]
 name = "An invalidated capture stays open"
@@ -124,16 +132,6 @@ old = "| _ -> (* The stream has no capture, or joined another stream's. *) ()"
 new = '| _ -> discount_capture stream'
 
 [[mutant]]
-name = "A refused begin leaves a capture counted"
-red = "begin refused"
-file = "src/cuda.ml"
-old = '''
-if not !began then (
-          discount_capture stream;'''
-new = '''
-if not !began then ('''
-
-[[mutant]]
 name = "The end and the stream's destruction both take the capture off"
 red = "end overlapped by the stream's destruction"
 file = "src/cuda.ml"
@@ -146,16 +144,16 @@ new = '''
         Atomic.decr open_captures'''
 
 [[mutant]]
-name = "What is held is released before the graph has an owner"
-red = "hook raised after the begin and after the end"
+name = "A refused begin leaves a capture counted"
+red = "begin refused"
 file = "src/cuda.ml"
-old = 'Fun.protect ~finally:run_held_releases @@ fun () ->'
-new = 'run_held_releases ();'
+old = 'if not !began then discount_capture stream'
+new = 'ignore !began'
 
 [[mutant]]
-name = "Contexts are held"
-red = "contexts are not held"
+name = "Contexts wait"
+red = "contexts do not wait"
 edits = [
-  { file = "src/cuda.ml", old = '(quietly (fun () ->', new = '(finalize ~keep:() (fun () ->' },
-  { file = "src/cuda.ml", old = '(quietly release) ctx;', new = '(finalize ~keep:() release) ctx;' },
+  { file = "src/cuda.ml", old = '(quietly (fun () ->', new = '((fun release () -> if Atomic.get open_captures = 0 then quietly release ()) (fun () ->' },
+  { file = "src/cuda.ml", old = '(quietly release) ctx;', new = '(fun () -> if Atomic.get open_captures = 0 then quietly release ()) ctx;' },
 ]

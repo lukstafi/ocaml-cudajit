@@ -5,8 +5,8 @@
     delivered during finalization can be lost. Where an explicit cleanup function is available, call
     it directly to learn of failures.
 
-    While a graph capture is open, on any thread and in any mode, most finalizers' releases wait:
-    see {!Graph.begin_capture}.
+    While a graph capture is open, on any thread and in any mode, finalizers release nothing but
+    contexts: see {!Graph.begin_capture}.
 
     Do not let an exception from outside interrupt a call of this library. A finalizer of the
     program can raise one at any allocation, and so can a signal handler: that of [Sys.catch_break]
@@ -1472,17 +1472,17 @@ module Graph : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1gaac495e0527d1dd6437f95ee482f61865}
        cuStreamBeginCapture}.
 
-      The driver refuses many releases during a capture, and most refusals invalidate it. So what
-      the garbage collector finalizes while a capture is open, on any thread and in any mode, is
-      released when the last open capture ends, by the call that ends it: {!end_capture}, also when
-      it raises, {!Stream.destroy} of the capturing stream, or {!Device.primary_ctx_reset}.
-      Collecting a capturing stream destroys it at once, which ends its capture. Contexts are
-      released at once too, since the driver allows that during a capture. If the process exits
-      during a capture, what waits is left to the exit, like every value that is still alive then.
+      The driver refuses many releases during a capture, and most refusals invalidate it. So while a
+      capture is open, on any thread and in any mode, finalizers release nothing but contexts, which
+      the driver allows. Other garbage waits for the first garbage collection after the last open
+      capture has ended. A capture is ended by {!end_capture}, also when that raises, by
+      {!Stream.destroy} of the capturing stream, or by {!Device.primary_ctx_reset}. Collecting a
+      capturing stream destroys it at once, which ends its capture.
 
       This covers none of the following:
-      - Captures started by other code, not through this function, and a finalizer's release that
-        another thread is already running when the capture begins.
+      - Captures started by other code, not through this function.
+      - A finalizer's release that has already started when a capture begins: on another thread, or
+        because {!cuda_call_hook} begins the capture when it hears of a call of that release.
       - Explicit releases, such as {!Deviceptr.mem_free}, and those that a constructor makes after
         {!cuda_call_hook} raised. They reach the driver during a capture too, and it can refuse
         them.
