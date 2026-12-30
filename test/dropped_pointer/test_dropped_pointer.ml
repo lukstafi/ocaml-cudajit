@@ -10,6 +10,35 @@ extern "C" __global__ void touch(unsigned *data) { data[0] += counter[0]; }|}
 let compile () = Nvrtc.compile_to_ptx ~cu_src:source ~name:"touch" ~options:[] ~with_debug:false
 let load ptx = Module.load_data_ex ptx []
 let[@inline never] get_global ptx = fst (Module.get_global (load ptx) ~name:"counter")
+
+(* A finalizer makes the pointer to a global reachable again. The module must stay loaded for as
+   long as the pointer is stored, and be unloaded after that. *)
+let test_stored_by_finalizer name ptx =
+  (* Whether the driver accepted each unload, latest first. *)
+  let unloads = ref [] in
+  let hook ~message ~status =
+    if message = "cu_module_unload" then unloads := is_success status :: !unloads
+  in
+  let stored = ref None in
+  let[@inline never] get_and_drop () =
+    Gc.finalise (fun ptr -> stored := Some ptr) (get_global ptx)
+  in
+  let collect () =
+    Gc.full_major ();
+    Gc.full_major ()
+  in
+  cuda_call_hook := Some hook;
+  get_and_drop ();
+  collect ();
+  let was_stored = Option.is_some !stored and early = !unloads <> [] in
+  stored := None;
+  collect ();
+  cuda_call_hook := None;
+  if not was_stored then failwith (name ^ ": the pointer's own finalizer did not run");
+  if early then failwith (name ^ ": the module was unloaded under its pointer");
+  if !unloads <> [ true ] then failwith (name ^ ": no single successful unload after the drop");
+  Printf.printf "%s: PASS\n%!" name
+
 let free_async = "cu_mem_free_async"
 
 (* The one case to run, if given. *)
@@ -125,6 +154,8 @@ let () =
       Stream.memset_d8 ptr zero8 ~length:16 stream);
   last_use_of_global "Deviceptr.memset_d8 of a global" "cu_memset_d8" (fun ptr ->
       Deviceptr.memset_d8 ptr zero8 ~length:16);
+  let name = "Module.get_global, stored by a finalizer" in
+  if Option.fold only ~none:true ~some:(String.equal name) then test_stored_by_finalizer name ptx;
   (* The asynchronous copies used [host] and [kept]. The unloading of the kernel's module would look
      like that of a global's. *)
   ignore (Sys.opaque_identity (host, kept, kernel));
