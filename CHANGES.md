@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- Synchronizing `Stream.no_stream`, or `Context.synchronize`, no longer releases
+  a `Delimited_event` recorded on `no_stream` in another context while its work
+  is pending. `Delimited_event.wait` on it then did nothing, so work could start
+  too early. The library queries such events, and releases the finished ones. It
+  reports that to `cuda_call_hook` as `cu_event_query` (#73).
+
 - After `Device.primary_ctx_reset`, cleaning up what the reset destroyed no
   longer calls the driver, whether a finalizer or an explicit call such as
   `Deviceptr.mem_free` does it. It could crash the process, or free newer memory

@@ -1,0 +1,16 @@
+Stream.is_ready in another context: PASS
+Context.synchronize in another context: PASS
+Stream.synchronize in another context: PASS
+Context.synchronize in another context until the work is finished: PASS
+Stream.synchronize in another context until the work is finished: PASS
+event recorded in the hook of Context.synchronize in the same context: PASS
+event recorded in the hook of Context.synchronize in another context: PASS
+event recorded in the hook of Stream.synchronize in the same context: PASS
+event recorded in the hook of Stream.synchronize in another context: PASS
+Context.synchronize with a hook that leaves another context current: PASS
+Context.synchronize with a hook that leaves no context current: PASS
+Stream.synchronize with a hook that leaves another context current: PASS
+Stream.synchronize with a hook that leaves no context current: PASS
+a raising hook of the query: PASS
+a dropped context: PASS
+a hook of the query that releases the event: PASS

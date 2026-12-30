@@ -1535,34 +1535,6 @@ let forget_released stream =
     (Atomic.get stream.owned_events);
   retain_only (fun event -> not event.is_released) stream.owned_events
 
-(* The events are destroyed in the stream's context, since CUDA does not document that
-   [cuEventDestroy] works in another one. Every call is reported even if the hook raises or the
-   driver refuses one, and the first exception is raised at the end. An event that was not destroyed
-   stays with the stream, for the next synchronization. *)
-let release_stream ~completed stream =
-  release_lifetimes ~completed stream;
-  forget_released stream;
-  let covered = List.filter (fun event -> not event.is_released) completed.events in
-  if covered <> [] then
-    attempt_all (fun attempt ->
-        let report message = Option.iter (fun status -> attempt (fun () -> check message status)) in
-        let context = new_origin () in
-        let status = unless_ended (Cuda.cu_stream_get_ctx_of stream.stream stream.origin context) in
-        keep_alive stream;
-        report "cu_stream_get_ctx" status;
-        if status = Some CUDA_SUCCESS then (
-          let pushed, released =
-            with_context context (fun () -> List.filter_map destroy_unreleased covered)
-          in
-          forget_released stream;
-          report "cu_ctx_push_current" pushed;
-          Option.iter
-            (fun (destroyed, restored) ->
-              List.iter (fun status -> report "cu_event_destroy" (Some status)) destroyed;
-              report "cu_ctx_pop_current" (Some restored))
-            released)
-        else forget_released stream)
-
 let no_stream =
   {
     args_lifetimes = Atomic.make [];
@@ -1574,6 +1546,80 @@ let no_stream =
     destroyed = Atomic.make false;
     gate = open_gate ();
   }
+
+let same_context origin (event : delimited_event) =
+  Nativeint.equal (context_address origin) (context_address event.origin)
+
+(* Destroys the events in their own contexts, since CUDA does not document that [cuEventDestroy]
+   works in another one. *)
+let rec destroy_events ~report stream = function
+  | [] -> ()
+  | (event : delimited_event) :: _ as events ->
+      let here, elsewhere = List.partition (same_context event.origin) events in
+      let pushed, released =
+        with_context event.origin (fun () -> List.filter_map destroy_unreleased here)
+      in
+      forget_released stream;
+      report "cu_ctx_push_current" pushed;
+      Option.iter
+        (fun (destroyed, restored) ->
+          List.iter (fun status -> report "cu_event_destroy" (Some status)) destroyed;
+          report "cu_ctx_pop_current" (Some restored))
+        released;
+      destroy_events ~report stream elsewhere
+
+(* Those of the events whose work is finished. An error of the query is no failure of the caller's
+   check, so the hook hears of it but nothing is raised, and the event stays. *)
+let finished ~attempt events =
+  let queried =
+    List.filter_map
+      (fun (event : delimited_event) ->
+        if event.is_released then None
+        else
+          let status = Cuda.cu_event_query_of event.event event.origin in
+          Option.map (fun status -> (event, status)) (unless_ended status))
+      events
+  in
+  List.iter
+    (fun (_, status) ->
+      attempt (fun () ->
+          call_hook "cu_event_query"
+            (match status with CUDA_ERROR_NOT_READY -> CUDA_SUCCESS | status -> status)))
+    queried;
+  List.filter_map (fun (event, status) -> if is_success status then Some event else None) queried
+
+(* [completed] says nothing about the events of other contexts, which [no_stream] can have. Such an
+   event is released once its own work is finished, since nobody may ever check its context again,
+   and the event keeps that alive.
+
+   Every call is reported even if the hook raises or the driver refuses one, and the first exception
+   is raised at the end. An event that was not destroyed stays with the stream, for the next
+   synchronization. *)
+let release_stream ~completed stream =
+  release_lifetimes ~completed stream;
+  forget_released stream;
+  (* A released event no longer retains its context, which must outlive the pushes and pops. *)
+  let owners = List.map (fun (event : delimited_event) -> event.owner) completed.events in
+  let covered, others =
+    List.filter (fun event -> not event.is_released) completed.events
+    |> List.partition (same_context completed.checked_in)
+  in
+  attempt_all (fun attempt ->
+      let report message = Option.iter (fun status -> attempt (fun () -> check message status)) in
+      (* The driver would name the current context for [no_stream], and a hook may have changed that
+         since the check. *)
+      (if stream == no_stream || covered = [] then destroy_events ~report stream covered
+       else
+         let context = new_origin () in
+         let status =
+           unless_ended (Cuda.cu_stream_get_ctx_of stream.stream stream.origin context)
+         in
+         keep_alive stream;
+         report "cu_stream_get_ctx" status;
+         if status = Some CUDA_SUCCESS then destroy_events ~report stream covered
+         else forget_released stream);
+      destroy_events ~report stream (finished ~attempt others);
+      keep_alive owners)
 
 (* What the launches of streams use that the driver refused to synchronize when they were destroyed.
    Nothing tells when the device is done with it, short of a reset. *)

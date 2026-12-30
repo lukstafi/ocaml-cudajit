@@ -354,6 +354,9 @@ module Functions (F : Ctypes.FOREIGN) = struct
     F.foreign "cudajit_cuEventSynchronize_of"
       F.(cu_event @-> ptr uint64_t @-> returning E.cu_result)
 
+  let cu_event_query_of =
+    F.foreign "cudajit_cuEventQuery_of" F.(cu_event @-> ptr uint64_t @-> returning E.cu_result)
+
   let cu_event_destroy_of =
     F.foreign "cudajit_cuEventDestroy_of" F.(cu_event @-> ptr uint64_t @-> returning E.cu_result)
 
