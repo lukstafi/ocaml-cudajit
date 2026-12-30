@@ -955,9 +955,6 @@ module Stream : sig
       caller's duty. It is not checked, and neglecting it can crash the process or free memory in
       use:
       - Free memory only as {!mem_free} says.
-      - Synchronizing the stream destroys its delimited events, and synchronizing one of these
-        destroys that one. Meanwhile no other thread may use these events, nor synchronize the
-        stream too if it has unreleased ones.
       - From {!Graph.begin_capture} to {!Graph.end_capture}, only the capturing thread may use the
         stream.
       - While a thread destroys the stream, other threads may only do what {!destroy} lists.
@@ -1086,11 +1083,9 @@ module Stream : sig
       releases it. Synchronizing another one releases it only if a query finds its work finished, so
       an event does not stay for good in a context that is no longer used.
 
-      Do not synchronize [no_stream], or use its delimited events, in several threads or domains at
-      once, not even in different contexts: one could use an event that another is destroying. Do
-      not record an event on it from a finalizer, or its hook, that can run during {!Context.create}
-      either: the event may not retain the new context, as described there. This is not checked, and
-      can crash the process. *)
+      Do not record an event on it from a finalizer, or its hook, that can run during
+      {!Context.create}: the event may not retain the new context, as described there. This is not
+      checked, and can crash the process. *)
 
   val launch_kernel :
     Module.func ->
@@ -1234,13 +1229,14 @@ module Stream : sig
       While a thread destroys the stream, other threads, also of different domains, may only:
       - free memory of the stream, by {!mem_free} under the conditions stated there, or because a
         finalizer does;
+      - use its delimited events, by calls that do not take the stream itself;
       - call {!destroy} on it too. That returns at once, so maybe before the stream's work is
         finished and the stream is destroyed.
 
-      Any other call on the stream or on one of its delimited events must have returned before. It
-      raises {!Use_after_free} only if it sees in time that the destruction has started. If not, the
-      driver can get the destroyed handle, which can crash the process or reach a newer stream. This
-      also holds for {!launch_kernel} and the others that check right before the driver call.
+      Any other call on the stream must have returned before. It raises {!Use_after_free} only if it
+      sees in time that the destruction has started. If not, the driver can get the destroyed
+      handle, which can crash the process or reach a newer stream. This also holds for
+      {!launch_kernel} and the others that check right before the driver call.
 
       A call that begins after the stream was destroyed never passes it to the driver. {!mem_free}
       frees without it, and any other call that needs it raises {!Use_after_free}. The call can
@@ -1435,7 +1431,12 @@ module Delimited_event : sig
 
       If a finalizer of the caller's makes the event reachable again, the owner can have been
       finalized with it, which destroys the event. {!is_released} is true then, and no call here
-      passes the event to the driver. *)
+      passes the event to the driver.
+
+      Several threads, also of different domains, can use an event at the same time, and release it
+      by synchronizing it or its owner. It is destroyed once. The release waits for calls on the
+      event that other threads have in progress, and a call that comes after it finds the event
+      released. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
@@ -1449,13 +1450,9 @@ module Delimited_event : sig
   (** Returns true if the delimited event is already released using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
        cuEventDestroy}. The event will be released by {!synchronize} and {!Stream.synchronize}. Also
-      true once {!Device.primary_ctx_reset} has destroyed the event.
-
-      It is true while a release is in progress too. On a non-success status it becomes false again
-      before {!cuda_call_hook} runs for that release, allowing a later synchronization to retry. So
-      a finalizer's hook or another thread that runs during the release can read [true], and find
-      {!query}, {!synchronize} and {!wait} making no driver call, for an event that the driver then
-      refuses to destroy. *)
+      true once {!Device.primary_ctx_reset} has destroyed the event. Once true, it stays so. If the
+      driver refuses to destroy the event, it stays false, and a later synchronization tries again.
+  *)
 
   val query : t -> bool
   (** See {!Event.query}. [query event] returns [true] if [is_released event]. *)

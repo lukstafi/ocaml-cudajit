@@ -1,0 +1,62 @@
+# Deliberate breakages of the library that test_event_domains must catch, each with the case
+# that must fail (`red`). From the root of the repository, on a machine with a CUDA GPU and OCaml 5:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red 'FAIL: ' \
+#     --mutants test/event_domains/mutants.toml -- \
+#     dune exec test/event_domains/test_event_domains.exe
+#
+# The head of ../refused_free/mutants.toml says where the tool comes from, what its exit statuses
+# mean, and what to do when an edit no longer applies.
+
+[[mutant]]
+name = "A release does not exclude other calls"
+red = "no_stream in two contexts: FAIL"
+file = "cuda_ffi/cudajit_origin.h"
+old = '''
+  cudajit_exclude(&state->lock);
+  if (!state->released) status = cudajit_cuEventDestroy_of(event, origin);
+  if (status == CUDA_SUCCESS) state->released = 1;
+  cudajit_unexclude(&state->lock);'''
+new = '''
+  cudajit_share(&state->lock);
+  if (!state->released) status = cudajit_cuEventDestroy_of(event, origin);
+  if (status == CUDA_SUCCESS) state->released = 1;
+  cudajit_unshare(&state->lock);'''
+
+[[mutant]]
+name = "A query does not hold the lock over its driver call"
+red = "no_stream in two contexts: FAIL"
+file = "cuda_ffi/cudajit_origin.h"
+old = '''
+  if (!state->released) status = cudajit_cuEventQuery_of(event, origin);
+  cudajit_unshare(&state->lock);'''
+new = '''
+  int released = state->released;
+  cudajit_unshare(&state->lock);
+  if (!released) status = cudajit_cuEventQuery_of(event, origin);'''
+
+[[mutant]]
+name = "A synchronization does not hold the lock over its driver call"
+red = "no_stream in two contexts: FAIL"
+file = "cuda_ffi/cudajit_origin.h"
+old = '''
+  if (!state->released) status = cudajit_cuEventSynchronize_of(event, origin);
+  cudajit_unshare(&state->lock);'''
+new = '''
+  int released = state->released;
+  cudajit_unshare(&state->lock);
+  if (!released) status = cudajit_cuEventSynchronize_of(event, origin);'''
+
+[[mutant]]
+name = "A wait does not hold the lock over its driver call"
+red = "no_stream in two contexts: FAIL"
+file = "cuda_ffi/cudajit_origin.h"
+old = '''
+  if (!state->released && !cudajit_is_ended(origin)) status = cuStreamWaitEvent(stream, event, flags);
+  cudajit_unshare(&cudajit_resets_lock);
+  cudajit_unshare(&state->lock);'''
+new = '''
+  int released = state->released;
+  cudajit_unshare(&state->lock);
+  if (!released && !cudajit_is_ended(origin)) status = cuStreamWaitEvent(stream, event, flags);
+  cudajit_unshare(&cudajit_resets_lock);'''

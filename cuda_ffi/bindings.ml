@@ -360,15 +360,31 @@ module Functions (F : Ctypes.FOREIGN) = struct
   let cu_stream_destroy_of =
     F.foreign "cudajit_cuStreamDestroy_of" F.(cu_stream @-> ptr uint64_t @-> returning E.cu_result)
 
-  let cu_event_synchronize_of =
-    F.foreign "cudajit_cuEventSynchronize_of"
-      F.(cu_event @-> ptr uint64_t @-> returning E.cu_result)
-
-  let cu_event_query_of =
-    F.foreign "cudajit_cuEventQuery_of" F.(cu_event @-> ptr uint64_t @-> returning E.cu_result)
-
   let cu_event_destroy_of =
     F.foreign "cudajit_cuEventDestroy_of" F.(cu_event @-> ptr uint64_t @-> returning E.cu_result)
+
+  (* Here [ptr void] is the state of a delimited event. *)
+  let event_state_size = F.foreign "cudajit_event_state_size" F.(void @-> returning size_t)
+  let init_event_state = F.foreign "cudajit_init_event_state" F.(ptr void @-> returning void)
+
+  let event_is_released =
+    F.foreign "cudajit_event_is_released" F.(ptr void @-> ptr uint64_t @-> returning int)
+
+  let cu_event_query_unreleased =
+    F.foreign "cudajit_cuEventQuery_unreleased"
+      F.(cu_event @-> ptr void @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_event_synchronize_unreleased =
+    F.foreign "cudajit_cuEventSynchronize_unreleased"
+      F.(cu_event @-> ptr void @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_stream_wait_event_unreleased =
+    F.foreign "cudajit_cuStreamWaitEvent_unreleased"
+      F.(cu_stream @-> uint @-> cu_event @-> ptr void @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_event_destroy_unreleased =
+    F.foreign "cudajit_cuEventDestroy_unreleased"
+      F.(cu_event @-> ptr void @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_graph_destroy_of =
     F.foreign "cudajit_cuGraphDestroy_of" F.(cu_graph @-> ptr uint64_t @-> returning E.cu_result)

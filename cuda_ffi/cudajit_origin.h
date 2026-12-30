@@ -36,6 +36,7 @@
 #include <windows.h>
 typedef SRWLOCK cudajit_lock;
 #define CUDAJIT_LOCK_INIT SRWLOCK_INIT
+#define cudajit_init_lock(lock) InitializeSRWLock(lock)
 #define cudajit_share(lock) AcquireSRWLockShared(lock)
 #define cudajit_unshare(lock) ReleaseSRWLockShared(lock)
 #define cudajit_exclude(lock) AcquireSRWLockExclusive(lock)
@@ -44,6 +45,7 @@ typedef SRWLOCK cudajit_lock;
 #include <pthread.h>
 typedef pthread_rwlock_t cudajit_lock;
 #define CUDAJIT_LOCK_INIT PTHREAD_RWLOCK_INITIALIZER
+#define cudajit_init_lock(lock) pthread_rwlock_init(lock, NULL)
 #define cudajit_share(lock) pthread_rwlock_rdlock(lock)
 #define cudajit_unshare(lock) pthread_rwlock_unlock(lock)
 #define cudajit_exclude(lock) pthread_rwlock_wrlock(lock)
@@ -282,6 +284,83 @@ CUDAJIT_CLEAN_UP(cuEventQuery, CUevent, cuEventQuery)
 CUDAJIT_CLEAN_UP(cuEventDestroy, CUevent, cuEventDestroy)
 CUDAJIT_CLEAN_UP(cuGraphDestroy, CUgraph, cuGraphDestroy)
 CUDAJIT_CLEAN_UP(cuGraphExecDestroy, CUgraphExec, cuGraphExecDestroy)
+
+/* Whether the driver destroyed a delimited event for the program. A call that
+   uses the event holds the lock shared, over the driver call too, and the
+   release holds it exclusively. So a release waits for the calls in progress in
+   other threads. No OCaml code runs with the lock held, and the work that such a
+   call can be waiting for ends without the release.
+
+   The *_unreleased functions return CUDAJIT_ENDED, without a driver call, if the
+   driver no longer has the event, also since a reset. */
+typedef struct {
+  cudajit_lock lock;
+  int released;
+} cudajit_event_state;
+
+static inline size_t cudajit_event_state_size(void) { return sizeof(cudajit_event_state); }
+
+/* Nothing destroys the lock. On the platforms of CUDA, Linux with glibc and
+   Windows, it is plain memory, and its initialization cannot fail. */
+static inline void cudajit_init_event_state(void *memory) {
+  cudajit_event_state *state = (cudajit_event_state *)memory;
+  cudajit_init_lock(&state->lock);
+  state->released = 0;
+}
+
+static inline CUresult cudajit_cuEventQuery_unreleased(CUevent event, void *memory,
+                                                       const uint64_t *origin) {
+  cudajit_event_state *state = (cudajit_event_state *)memory;
+  CUresult status = CUDAJIT_ENDED;
+  cudajit_share(&state->lock);
+  if (!state->released) status = cudajit_cuEventQuery_of(event, origin);
+  cudajit_unshare(&state->lock);
+  return status;
+}
+
+static inline CUresult cudajit_cuEventSynchronize_unreleased(CUevent event, void *memory,
+                                                             const uint64_t *origin) {
+  cudajit_event_state *state = (cudajit_event_state *)memory;
+  CUresult status = CUDAJIT_ENDED;
+  cudajit_share(&state->lock);
+  if (!state->released) status = cudajit_cuEventSynchronize_of(event, origin);
+  cudajit_unshare(&state->lock);
+  return status;
+}
+
+static inline CUresult cudajit_cuStreamWaitEvent_unreleased(CUstream stream, unsigned int flags,
+                                                            CUevent event, void *memory,
+                                                            const uint64_t *origin) {
+  cudajit_event_state *state = (cudajit_event_state *)memory;
+  CUresult status = CUDAJIT_ENDED;
+  cudajit_share(&state->lock);
+  cudajit_share(&cudajit_resets_lock);
+  if (!state->released && !cudajit_is_ended(origin)) status = cuStreamWaitEvent(stream, event, flags);
+  cudajit_unshare(&cudajit_resets_lock);
+  cudajit_unshare(&state->lock);
+  return status;
+}
+
+/* After a refusal the event stays unreleased, for another try. */
+static inline CUresult cudajit_cuEventDestroy_unreleased(CUevent event, void *memory,
+                                                         const uint64_t *origin) {
+  cudajit_event_state *state = (cudajit_event_state *)memory;
+  CUresult status = CUDAJIT_ENDED;
+  cudajit_exclude(&state->lock);
+  if (!state->released) status = cudajit_cuEventDestroy_of(event, origin);
+  if (status == CUDA_SUCCESS) state->released = 1;
+  cudajit_unexclude(&state->lock);
+  return status;
+}
+
+static inline int cudajit_event_is_released(void *memory, const uint64_t *origin) {
+  cudajit_event_state *state = (cudajit_event_state *)memory;
+  int released;
+  cudajit_share(&state->lock);
+  released = state->released;
+  cudajit_unshare(&state->lock);
+  return released || cudajit_ended(origin);
+}
 
 /* cuMemFree needs no current context, but the driver refuses it while a context
    is current that a reset has destroyed. A finalizer could not try again, so
