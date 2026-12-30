@@ -891,6 +891,12 @@ let destroy_stream_in_memset =
       let ptr = Deviceptr.mem_alloc ~size_in_bytes in
       (stream, fun () -> Stream.memset_d8 ptr (Unsigned.UChar.of_int 1) ~length:4 stream))
 
+let destroy_stream_in_get_context =
+  destroy_in_call ~message:"cu_stream_get_ctx" ~func:"Stream.get_context" ~arg:"stream"
+    ~destroy:Stream.destroy (fun () ->
+      let stream = Stream.create () in
+      (stream, fun () -> ignore (Stream.get_context stream)))
+
 let destroy_graph_in_instantiate =
   destroy_in_call ~message:"cu_graph_instantiate_with_flags" ~func:"Graph.instantiate" ~arg:"graph"
     ~destroy:Graph.destroy (fun () ->
@@ -1253,6 +1259,7 @@ let cases =
     ("Stream.destroy in Stream.launch_kernel", destroy_stream_in_launch);
     ("Stream.destroy in Stream.attach_mem", destroy_stream_in_attach_mem);
     ("Stream.destroy in Stream.memset_d8", destroy_stream_in_memset);
+    ("Stream.destroy in Stream.get_context", destroy_stream_in_get_context);
     ("Graph.destroy in Graph.instantiate", destroy_graph_in_instantiate);
     ("Graph.exec_destroy in Graph.launch", destroy_exec_in_graph_launch);
     ("Stream.destroy in Graph.launch", destroy_stream_in_graph_launch);

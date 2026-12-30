@@ -3058,13 +3058,12 @@ module Stream = struct
     stream
 
   let get_context stream =
-    check_freed ~func:"Stream.get_context" [ ("stream", stream.destroyed) ];
-    let ctx = Ctypes.allocate_n cu_context ~count:1 in
-    let status = Cuda.cu_stream_get_ctx stream.stream ctx in
-    let context = Ctypes.( !@ ) ctx in
-    check "cu_stream_get_ctx" status;
-    keep_alive stream;
-    context
+    let open Ctypes in
+    let ctx = allocate_n cu_context ~count:1 in
+    check "cu_stream_get_ctx"
+    @@ with_live_stream ~func:"Stream.get_context" stream (fun handle ->
+        Cuda.cu_stream_get_ctx handle ctx);
+    !@ctx
 
   let get_id stream =
     let open Ctypes in
