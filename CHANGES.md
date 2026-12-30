@@ -2,6 +2,11 @@
 
 ### Fixed
 
+- The third count of `Stream.total_unreleased_unfinished_delimited_events` is of the
+  events whose work is still pending. It was of the unreleased events whose work had
+  finished. The interface of `cuda_call_hook` now says that a query answered with
+  `CUDA_ERROR_NOT_READY` is reported as a success (#80).
+
 - A module stays loaded for as long as one of its functions is reachable, and the
   context of memory from `Deviceptr.mem_alloc` or `Stream.mem_alloc` stays for as
   long as the pointer is. If another finalizer had stored the function, its module

@@ -1,0 +1,6 @@
+(test
+ (name test_unfinished_events)
+ (libraries cudajit.cuda cudajit.nvrtc test_support)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))

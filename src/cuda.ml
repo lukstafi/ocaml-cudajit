@@ -2923,9 +2923,9 @@ module Stream = struct
     let totals =
       List.fold_left
         (fun (tot, unr, unf) e ->
-          ( tot + 1,
-            (if not (is_released e) then unr + 1 else unr),
-            if (not (is_released e)) && query_event e.event then unf + 1 else unf ))
+          (* Read once: the hook of the query can release the event. *)
+          if is_released e then (tot + 1, unr, unf)
+          else (tot + 1, unr + 1, if query_event e.event then unf else unf + 1))
         (0, 0, 0) (Atomic.get stream.owned_events)
     in
     (* The stream's finalizer destroys the events. *)

@@ -3,14 +3,6 @@
    waiting for a released event does nothing. Nor may it leave them there for good. *)
 open Cuda
 
-(* Runs for long enough that the checks which follow a launch find it pending. *)
-let source =
-  {|extern "C" __global__ void spin(unsigned *data) {
-  unsigned x = data[0];
-  for (int i = 0; i < 100000000; ++i) { x = x * 1664525u + 1013904223u; x ^= x >> 13; }
-  data[0] = x;
-}|}
-
 let expect what condition = if not condition then failwith what
 
 let in_context context f =
@@ -66,7 +58,9 @@ let () =
   let here = Context.create [] device in
   let elsewhere = Context.create [] device in
   Context.set_current here;
-  let ptx = Nvrtc.compile_to_ptx ~cu_src:source ~name:"spin" ~options:[] ~with_debug:false in
+  let ptx =
+    Nvrtc.compile_to_ptx ~cu_src:Test_support.spin_source ~name:"spin" ~options:[] ~with_debug:false
+  in
   let kernel = Module.get_function (Module.load_data_ex ptx []) ~name:"spin" in
   let ptr = Deviceptr.mem_alloc ~size_in_bytes:16 in
   let launch () =
