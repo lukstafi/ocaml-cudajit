@@ -1,6 +1,6 @@
-# Deliberate breakages of `Context.create` that test_context_create must catch, each with the case that
-# must fail (`red`). The head of test/refused_free/mutants.toml says how to run them. Take this
-# directory's file and test, and --red ': FAIL$'.
+# Deliberate breakages of `Context.create` and `Context.get_primary` that test_context_create must
+# catch, each with the case that must fail (`red`). The head of test/refused_free/mutants.toml says
+# how to run them. Take this directory's file and test, and --red ': FAIL$'.
 
 [[mutant]]
 name = "The hook runs before the context is registered"
@@ -27,3 +27,20 @@ red = "memory, hook raises: FAIL"
 file = "src/cuda.ml"
 old = 'quietly (fun () -> clean_up "cu_ctx_pop_current" (Cuda.cu_ctx_pop_current_if ctx)) ();'
 new = '();'
+
+[[mutant]]
+name = "The hook runs before the primary context is registered"
+red = "primary context, a delimited event on no_stream, hook returns: FAIL"
+file = "src/cuda.ml"
+old = '''
+        let ctx = !@retained in'''
+new = '''
+        call_hook "cu_device_primary_ctx_retain" status;
+        let ctx = !@retained in'''
+
+[[mutant]]
+name = "The primary context is released as soon as the hook raises"
+red = "primary context, a stream, hook raises: FAIL"
+file = "src/cuda.ml"
+old = 'if is_success status && Option.is_none !owned then quietly release ();'
+new = 'if is_success status then quietly release ();'

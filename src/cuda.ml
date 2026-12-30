@@ -1991,18 +1991,28 @@ module Context = struct
 
   let get_primary device =
     let open Ctypes in
-    let ctx = allocate_n cu_context ~count:1 in
-    let status = Cuda.cu_device_primary_ctx_retain ctx device in
+    let retained = allocate_n cu_context ~count:1 in
     let release () = Device.primary_ctx_release device in
-    let ctx =
-      own_created "cu_device_primary_ctx_retain" status ~release (fun () ->
-          let ctx = !@ctx in
-          (* [finalise_last]: see [register_context]. *)
-          Stdlib.Gc.finalise_last (quietly release) ctx;
-          ctx)
-    in
-    register_context ctx;
-    ctx
+    let owned = ref None in
+    let status = Cuda.cu_device_primary_ctx_retain retained device in
+    (* The finalizer comes before the hook for the reason given in [create], with the same boundary:
+       the primary context can be current here although no value retained it. *)
+    try
+      if is_success status then (
+        let ctx = !@retained in
+        let result = Some ctx in
+        (* [finalise_last], and before the registration: see [register_context]. *)
+        Stdlib.Gc.finalise_last (quietly release) ctx;
+        owned := result;
+        register_context ctx);
+      check "cu_device_primary_ctx_retain" status;
+      Option.get !owned
+    with exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      (* Once there is a finalizer, the release is left to it: what the hook has made can still use
+         the context. *)
+      if is_success status && Option.is_none !owned then quietly release ();
+      Printexc.raise_with_backtrace exn bt
 
   let synchronize () =
     let status, completed = check_completed no_stream Cuda.cu_ctx_synchronize_in in

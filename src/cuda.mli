@@ -43,12 +43,12 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
 
     The hook can raise. If it does so after the driver created something, the constructor attempts
     to release the new resource immediately and propagates the hook's exception, even if the release
-    fails or its hook raises too. This holds for {!Context.get_primary}, {!Module.load_data_ex},
-    {!Deviceptr.mem_alloc}, {!Stream.create}, {!Stream.mem_alloc}, {!Event.create},
-    {!Delimited_event.record}, {!Graph.end_capture} and {!Graph.instantiate}. {!Context.create}
-    leaves the new context to its finalizer instead, since what the hook made in it can still use
-    it. A refusal by the driver creates nothing, so nothing is released. Any other call that
-    succeeded keeps its effect when the hook raises.
+    fails or its hook raises too. This holds for {!Module.load_data_ex}, {!Deviceptr.mem_alloc},
+    {!Stream.create}, {!Stream.mem_alloc}, {!Event.create}, {!Delimited_event.record},
+    {!Graph.end_capture} and {!Graph.instantiate}. {!Context.create} and {!Context.get_primary}
+    leave the context to its finalizer instead, since what the hook made in it can still use it. A
+    refusal by the driver creates nothing, so nothing is released. Any other call that succeeded
+    keeps its effect when the hook raises.
 
     A finalizer, and so its hook, can run during another call of this library. If it destroys there
     the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem}, {!Graph.instantiate}
@@ -424,8 +424,16 @@ module Context : sig
       The context is finalized using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__PRIMARY__CTX.html#group__cuda__primary__ctx_1gaf2a8bc16f8df0c88031f6a1ba3d6e8ad}
        cuDevicePrimaryCtxRelease}. The underlying CUDA context will be reset once the last reference
-      to it is released. If {!cuda_call_hook} raises after the retain, that one reference is
-      released. *)
+      to it is released.
+
+      What is made while this context is current retains the context value as for {!create}. This
+      includes what {!cuda_call_hook} makes there when it hears of the retain: the primary context
+      can be current already. It does not include what an unrelated finalizer, or its hook, makes
+      there before that, if no other value of this context is alive. So the rule of {!create} for
+      finalizers also holds during this call.
+
+      If the hook raises after the retain, that one reference is released by the finalizer, once
+      nothing that the hook made in the context is alive. *)
 
   val get_device : unit -> Device.t
   (** See
@@ -1099,8 +1107,8 @@ module Stream : sig
       an event does not stay for good in a context that is no longer used.
 
       Do not record an event on it from a finalizer, or its hook, that can run during
-      {!Context.create}: the event may not retain the new context, as described there. This is not
-      checked, and can crash the process. *)
+      {!Context.create} or {!Context.get_primary}: the event may not retain the context, as
+      described there. This is not checked, and can crash the process. *)
 
   val launch_kernel :
     Module.func ->

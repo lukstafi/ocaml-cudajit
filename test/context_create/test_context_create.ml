@@ -1,6 +1,6 @@
-(* What [cuda_call_hook] makes while [Context.create] reports the new context retains that context,
-   also if the hook then raises. A mistake can crash the process, so each case has one of its
-   own. *)
+(* What [cuda_call_hook] makes while [Context.create] reports the new context, or
+   [Context.get_primary] the retained one, retains that context, also if the hook then raises. A
+   mistake can crash the process, so each case has one of its own. *)
 open Cuda
 
 exception Hook
@@ -14,7 +14,9 @@ let collect () =
 let destroyed = ref 0
 
 let hooked action ~message ~status =
-  if message = "cu_ctx_destroy" && is_success status then incr destroyed;
+  (match message with
+  | ("cu_ctx_destroy" | "cu_device_primary_ctx_release") when is_success status -> incr destroyed
+  | _ -> ());
   action message
 
 let current () = Sexplib0.Sexp.to_string (Context.sexp_of_t (Context.get_current ()))
@@ -61,30 +63,65 @@ let memory () =
   let ptr = Deviceptr.mem_alloc ~size_in_bytes:16 in
   fun () -> Deviceptr.mem_free ptr
 
-let run make ~raises =
+type constructor = {
+  call : string; (* The hook makes something when it hears of this. *)
+  arrange : Device.t -> unit;
+  construct : Device.t -> Context.t;
+  stays_current : raises:bool -> bool; (* The context is current after the call. *)
+}
+
+let create =
+  {
+    call = "cu_ctx_create";
+    arrange = ignore;
+    construct = Context.create [];
+    stays_current = (fun ~raises -> not raises);
+  }
+
+(* Only a context that is already current can be used in the hook, and only one that no value
+   retains depends on the new value. So this makes the primary context current, and drops its last
+   value. *)
+let get_primary =
+  let arrange device =
+    let[@inline never] retain () = Context.push_current (Context.get_primary device) in
+    retain ();
+    cuda_call_hook := Some (hooked ignore);
+    collect ();
+    expect "the primary context is still retained" (!destroyed = 1);
+    destroyed := 0
+  in
+  {
+    call = "cu_device_primary_ctx_retain";
+    arrange;
+    construct = Context.get_primary;
+    stays_current = (fun ~raises:_ -> true);
+  }
+
+let run { call; arrange; construct; stays_current } make ~raises =
   init ();
   let device = Device.get ~ordinal:0 in
   let caller = Context.create [] device in
   let before = current () in
+  arrange device;
   let use = ref ignore in
   let made = ref false in
   let[@inline never] create () =
     let action message =
-      if message = "cu_ctx_create" && not !made then (
+      if message = call && not !made then (
         made := true;
         use := make ();
         if raises then raise Hook)
     in
     cuda_call_hook := Some (hooked action);
-    match Context.create [] device with
+    match construct device with
     | ctx ->
         expect "the hook's exception was lost" (not raises);
         expect "the new context is not current" (current () <> before);
-        ignore (Context.pop_current ());
         ignore (Sys.opaque_identity ctx)
     | exception Hook -> expect "raised without the hook" raises
   in
   create ();
+  if stays_current ~raises then ignore (Context.pop_current ());
   cuda_call_hook := Some (hooked ignore);
   expect "the previous context is not current" (current () = before);
   collect ();
@@ -108,14 +145,16 @@ let makers =
     ("memory", memory);
   ]
 
-let cases =
+let cases_of prefix constructor =
   List.concat_map
     (fun (name, make) ->
       [
-        (name ^ ", hook returns", fun () -> run make ~raises:false);
-        (name ^ ", hook raises", fun () -> run make ~raises:true);
+        (prefix ^ name ^ ", hook returns", fun () -> run constructor make ~raises:false);
+        (prefix ^ name ^ ", hook raises", fun () -> run constructor make ~raises:true);
       ])
     makers
+
+let cases = cases_of "" create @ cases_of "primary context, " get_primary
 
 let () =
   match Sys.argv with
