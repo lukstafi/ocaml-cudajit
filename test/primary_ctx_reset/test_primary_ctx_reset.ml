@@ -1215,7 +1215,7 @@ let cases =
     ("memory freed on a stream", cleaned_up ~explicit:true memory_freed_on_a_stream);
     ("no_stream's memory finalized", cleaned_up ~expected:[ "cu_mem_free" ] default_stream_memory);
     ( "no_stream's memory freed",
-      cleaned_up ~explicit:true ~expected:[ "cu_mem_free_async" ] default_stream_memory );
+      cleaned_up ~explicit:true ~expected:[ "cu_mem_free" ] default_stream_memory );
     ("a stream's memory finalized", cleaned_up ~expected:[ "cu_mem_free" ] stream_memory);
     ("a stream's memory freed", cleaned_up ~explicit:true ~expected:[ "cu_mem_free" ] stream_memory);
     ( "a destroyed stream's memory finalized",

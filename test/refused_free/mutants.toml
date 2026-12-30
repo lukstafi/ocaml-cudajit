@@ -18,16 +18,12 @@
 [[mutant]]
 name = "Default-stream finalizer lets the hook's exception escape"
 red = "Stream.mem_free on the default stream finalizer retry: finalizer raised"
-edits = [
-  { file = "src/cuda.ml", old = 'let report message = Option.iter (quietly (check message)) in', new = '''
-let report message =
-    Option.iter (fun status -> try check message status with Cuda_error _ -> ())
-  in''' },
-  { file = "src/cuda.ml", old = '(finalize ~keep:keep_ctx_alive free_dropped)', new = '''
+file = "src/cuda.ml"
+old = '(finalize ~keep:keep_ctx_alive free_dropped)'
+new = '''
 (fun allocation ->
           (try free_dropped allocation with Cuda_error _ -> ());
-          keep_alive keep_ctx_alive)''' },
-]
+          keep_alive keep_ctx_alive)'''
 
 [[mutant]]
 name = "Deviceptr finalizer lets Cuda_error escape"
@@ -46,28 +42,23 @@ new = '''
 [[mutant]]
 name = "Default-stream finalizer lets Cuda_error escape"
 red = "Stream.mem_free on the default stream finalizer wait: finalizer raised"
-edits = [
-  { file = "src/cuda.ml", old = 'let report message = Option.iter (quietly (check message)) in', new = '''
-let report message =
-    Option.iter (fun status ->
-        try check message status with Cuda_error _ as exn -> raise exn | _ -> ())
-  in''' },
-  { file = "src/cuda.ml", old = '(finalize ~keep:keep_ctx_alive free_dropped)', new = '''
+file = "src/cuda.ml"
+old = '(finalize ~keep:keep_ctx_alive free_dropped)'
+new = '''
 (let rec release allocation =
            if Atomic.get open_captures = 0 then
              try free_dropped allocation with Cuda_error _ as exn -> raise exn | _ -> ()
            else Gc.finalise release allocation;
            keep_alive keep_ctx_alive
          in
-         release)''' },
-]
+         release)'''
 
 [[mutant]]
 name = "Default-stream finalizer skips the free"
 red = "Stream.mem_free on the default stream finalizer retry: cu_mem_free_async reported"
 file = "src/cuda.ml"
-old = '(free, free, fun () -> find_context lookup)'
-new = '(free, ignore, fun () -> find_context lookup)'
+old = '(free_on_no_stream, free_on_no_stream, lookup.made_in'
+new = '(free_on_no_stream, ignore, lookup.made_in'
 
 [[mutant]]
 name = "Destroyed-stream finalizer skips the free"
@@ -83,17 +74,19 @@ file = "src/cuda.ml"
 old = 'if Atomic.compare_and_set freed false true then free_marked allocation'
 new = '''
 if Atomic.compare_and_set freed false true then
-      clean_up "cu_mem_free" (free_unreported allocation)'''
+      let (Deviceptr { ptr; origin; _ }) = allocation in
+      let status = Cuda.cu_mem_free_of ptr origin in
+      if not (is_success status || is_skipped status) then Atomic.set freed false;
+      clean_up "cu_mem_free" status'''
 
 [[mutant]]
 name = "Stream.mem_free drops the wrapper on the default stream"
 red = "Stream.mem_free on the default stream finalizer retry: finalized during the refusal hook"
 file = "src/cuda.ml"
-old = '| status -> Deviceptr.check_free allocation "cu_mem_free_async" status'
-new = '''
-| status ->
-          if not (is_success status) then Atomic.set freed false;
-          check "cu_mem_free_async" status'''
+old = '''
+    (* On the caller's last use, the finalizer waits until the hook has heard of the free. *)
+    keep_alive allocation'''
+new = '    ignore (allocation : deviceptr)'
 
 [[mutant]]
 name = "Stream.mem_free drops the wrapper after stream destruction"
@@ -102,4 +95,6 @@ file = "src/cuda.ml"
 old = '| Drained | Undrained -> Deviceptr.free_marked allocation'
 new = '''
 | Drained | Undrained ->
-                clean_up "cu_mem_free" (Deviceptr.free_unreported allocation)'''
+                let status = Cuda.cu_mem_free_of ptr memory_origin in
+                if not (is_success status || is_skipped status) then Atomic.set freed false;
+                clean_up "cu_mem_free" status'''

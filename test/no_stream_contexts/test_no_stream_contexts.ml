@@ -1,5 +1,6 @@
 (* [Stream.no_stream] is the default stream of whichever context is current. What a launch on it
-   uses stays retained until a check in the context of that launch, or a reset of it. *)
+   uses stays retained until a check in the context of that launch, or a reset of it. Memory freed
+   on it is freed on the default stream of the memory's own context. *)
 open Cuda
 
 (* Long enough to outlast the collections that follow a launch. *)
@@ -135,6 +136,60 @@ let () =
       let exec = Graph.instantiate graph in
       (switching_launch n (fun () -> Graph.launch exec Stream.no_stream), 2));
   if !launched = 0 then failwith "no graph launch succeeded";
+  (* An allocation of [ctx] is freed at once, though launches on the default stream there still
+     write to it. The default stream of [idle] has nothing to wait for: a free that is ordered there
+     lets the next allocation there have the memory. *)
+  let launches = ref 4 in
+  let test_free name alloc =
+    Printf.printf "%s, freed on no_stream while the context changes: %!" name;
+    let size_in_bytes = 1 lsl 21 in
+    in_context idle (fun () ->
+        let current () = Sexplib0.Sexp.to_string (Context.sexp_of_t (Context.get_current ())) in
+        let before = current () in
+        let ptr = in_context ctx (fun () -> alloc ~size_in_bytes) in
+        Stream.mem_free Stream.no_stream ptr;
+        if current () <> before then failwith (name ^ ": the free changes the current context"));
+    let rec free_and_reuse ~first ~second n =
+      Context.synchronize ();
+      let ptr = alloc ~size_in_bytes in
+      for _ = 1 to !launches do
+        launch kernel Stream.no_stream ptr
+      done;
+      record ();
+      let reached = switching ~first ~second n (fun () -> Stream.mem_free Stream.no_stream ptr) in
+      let pending () = not (Event.query event) in
+      let lasted, unsafe =
+        in_context idle (fun () ->
+            let next = Stream.mem_alloc Stream.no_stream ~size_in_bytes in
+            let lasted = pending () in
+            (* The driver may also reuse the memory by making this stream wait for the launches. *)
+            Stream.synchronize Stream.no_stream;
+            let unsafe = Deviceptr.equal next ptr && pending () in
+            Stream.mem_free Stream.no_stream next;
+            (lasted, unsafe))
+      in
+      if unsafe then failwith (name ^ ": the memory is reused while the launches are pending");
+      if lasted then reached
+      else if !launches > 1000 then failwith (name ^ ": the launches do not last")
+      else (
+        (* On a slow or busy machine they can end before the memory could be reused. *)
+        launches := 2 * !launches;
+        free_and_reuse ~first ~second n)
+    in
+    let rec loop ~first ~second n =
+      if free_and_reuse ~first ~second n then loop ~first ~second (n + 1)
+    in
+    loop ~first:ctx ~second:idle 1;
+    loop ~first:idle ~second:ctx 1;
+    print_endline "PASS"
+  in
+  test_free "Memory of no_stream" (Stream.mem_alloc Stream.no_stream);
+  test_free "Memory of a stream" (fun ~size_in_bytes ->
+      (* It belongs to the stream's context, not to the current one. *)
+      let ptr = in_context idle (fun () -> Stream.mem_alloc owner ~size_in_bytes) in
+      Stream.synchronize owner;
+      ptr);
+  Context.synchronize ();
   let ctx_released = ref false and idle_released = ref false in
   let[@inline never] launch_released kernel released =
     let ptr = Deviceptr.mem_alloc ~size_in_bytes:16 in
