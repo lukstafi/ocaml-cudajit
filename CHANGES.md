@@ -2,6 +2,15 @@
 
 ### Fixed
 
+- `Stream.launch_kernel`, `Stream.attach_mem`, `Graph.instantiate` and
+  `Graph.launch` raise `Use_after_free` if a finalizer's `cuda_call_hook`
+  destroys the stream or the graph before the driver call. The driver could get
+  the destroyed handle, which can crash the process (#72).
+
+- The calls that take a `Deviceptr` raise `Use_after_free` if a finalizer's
+  `cuda_call_hook` frees it while they prepare the driver call. The driver could
+  get the freed address (#72).
+
 - A memset, a copy or `Stream.attach_mem` on the last use of a `Deviceptr` keeps
   it alive until the driver call has returned. A garbage collection during the
   call could free the memory first, and the driver then used an address that was

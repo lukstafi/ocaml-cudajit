@@ -1425,17 +1425,22 @@ let sexp_of_stream
 (* To the compiler, flambda included, this is a use of [value] with unknown effects, which it
    neither removes nor moves before an earlier call. *)
 let keep_alive value = ignore (Sys.opaque_identity value)
+let freed_flags args = List.map (fun (arg, Deviceptr { freed; _ }) -> (arg, freed)) args
 
 (* Makes a driver call on the addresses of device pointers that have not been freed, given with the
    names of their arguments. They stay reachable until the call returns, so their finalizers cannot
    free the memory on the caller's last use: at any allocation after an address is read, the driver
    could otherwise get one that is free, or belongs to another allocation already.
 
-   Every operation on a [deviceptr] goes through this, except for the frees, which mark the pointer
-   first, so that its finalizer does nothing, and [Stream.launch_kernel], which retains its
-   arguments for longer. *)
+   At an allocation of [call], a finalizer's hook can free the memory that has just been checked. So
+   convert the arguments of the driver call before this. Boundary: the generated binding can run a
+   finalizer at its entry even without an allocation, for example when another domain asked for a
+   collection.
+
+   Every operation on a [deviceptr] goes through this or [with_live_memory_on], except for the
+   frees, which mark the pointer first, so that its finalizer does nothing. *)
 let with_live_memory ~func args call =
-  check_freed ~func (List.map (fun (arg, Deviceptr { freed; _ }) -> (arg, freed)) args);
+  check_freed ~func (freed_flags args);
   let status = call () in
   keep_alive args;
   status
@@ -1445,14 +1450,33 @@ let with_live_memory ~func args call =
    new stream). The stream stays reachable until the call returns, so its finalizer cannot destroy
    the handle on the caller's last use. A live allocation of the stream does not prevent that.
 
-   Convert the arguments of the driver call before this: at an allocation of [call], a finalizer's
-   hook can destroy the stream that has just been checked. Boundary: [Stream.launch_kernel] and
-   [Stream.attach_mem] still convert theirs in [call]. *)
+   At an allocation of [call], a finalizer's hook can destroy the stream that has just been checked.
+   So convert the arguments of the driver call before this. *)
 let with_live_stream ~func stream call =
   check_freed ~func [ ("stream", stream.destroyed) ];
   let status = call stream.stream in
   keep_alive stream;
   status
+
+(* The status of a driver call that tested the [closed] flags of [args] itself, right before it used
+   their handles: see [cudajit_is_closed]. A flag is closed only after the value was marked as
+   destroyed, so if there was no driver call then this raises, before anybody can take the status
+   for the driver's. *)
+let unless_closed ~func args status =
+  (match status with
+  | CUDA_ERROR_UNCATEGORIZED 0x10001L (* CUDAJIT_CLOSED *) -> check_freed ~func args
+  | _ -> ());
+  status
+
+(* [with_live_memory] and [with_live_stream] by one check: a second one would allocate after the
+   first. [call] may test the stream's gate itself. *)
+let with_live_memory_on stream ~func args call =
+  let args_freed = freed_flags args @ [ ("stream", stream.destroyed) ] in
+  check_freed ~func args_freed;
+  let status = call stream.stream in
+  keep_alive args;
+  keep_alive stream;
+  unless_closed ~func args_freed status
 
 (* Makes the driver calls of [call] with the context of [origin] current, then makes the caller's
    context current again. Returns the status of the push, unless the origin has ended, and if the
@@ -2115,12 +2139,12 @@ module Deviceptr = struct
 
   let memcpy_H_to_D_at ~dst_offset ~dst:(Deviceptr { ptr; _ } as dst) ~(src : unit Ctypes.ptr)
       ~size_in_bytes =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int dst_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_H_to_D"
     @@ with_live_memory ~func:"Deviceptr.memcpy_H_to_D"
          [ ("dst", dst) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int dst_offset) in
-           Cuda.cu_memcpy_H_to_D ptr src @@ Unsigned.Size_t.of_int size_in_bytes)
+         (fun () -> Cuda.cu_memcpy_H_to_D ptr src size)
 
   let memcpy_H_to_D_unsafe = memcpy_H_to_D_at ~dst_offset:0
 
@@ -2135,12 +2159,12 @@ module Deviceptr = struct
 
   let memcpy_D_to_H_at ~(dst : unit Ctypes.ptr) ~src_offset ~src:(Deviceptr { ptr; _ } as src)
       ~size_in_bytes =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int src_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_D_to_H"
     @@ with_live_memory ~func:"Deviceptr.memcpy_D_to_H"
          [ ("src", src) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int src_offset) in
-           Cuda.cu_memcpy_D_to_H dst ptr @@ Unsigned.Size_t.of_int size_in_bytes)
+         (fun () -> Cuda.cu_memcpy_D_to_H dst ptr size)
 
   let memcpy_D_to_H_unsafe = memcpy_D_to_H_at ~src_offset:0
 
@@ -2149,51 +2173,51 @@ module Deviceptr = struct
 
   let memcpy_D_to_D ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
       ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~src:(Deviceptr { ptr = src_ptr; _ } as src) () =
+    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D" in
+    let dst_ptr = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+    let src_ptr = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_D_to_D"
     @@ with_live_memory ~func:"Deviceptr.memcpy_D_to_D"
          [ ("dst", dst); ("src", src) ]
-         (fun () ->
-           let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D" in
-           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
-           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
-           Cuda.cu_memcpy_D_to_D dst src @@ Unsigned.Size_t.of_int size_in_bytes)
+         (fun () -> Cuda.cu_memcpy_D_to_D dst_ptr src_ptr size)
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
       ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~dst_ctx
       ~src:(Deviceptr { ptr = src_ptr; _ } as src) ~src_ctx () =
+    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer" in
+    let dst_ptr = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+    let src_ptr = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_peer"
     @@ with_live_memory ~func:"Deviceptr.memcpy_peer"
          [ ("dst", dst); ("src", src) ]
-         (fun () ->
-           let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer" in
-           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
-           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
-           Cuda.cu_memcpy_peer dst dst_ctx src src_ctx @@ Unsigned.Size_t.of_int size_in_bytes)
+         (fun () -> Cuda.cu_memcpy_peer dst_ptr dst_ctx src_ptr src_ctx size)
 
   let memset_d8 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+    let size = Unsigned.Size_t.of_int length in
     check "cu_memset_d8"
     @@ with_live_memory ~func:"Deviceptr.memset_d8"
          [ ("ptr", allocation) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-           Cuda.cu_memset_d8 ptr v @@ Unsigned.Size_t.of_int length)
+         (fun () -> Cuda.cu_memset_d8 ptr v size)
 
   let memset_d16 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+    let size = Unsigned.Size_t.of_int length in
     check "cu_memset_d16"
     @@ with_live_memory ~func:"Deviceptr.memset_d16"
          [ ("ptr", allocation) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-           Cuda.cu_memset_d16 ptr v @@ Unsigned.Size_t.of_int length)
+         (fun () -> Cuda.cu_memset_d16 ptr v size)
 
   let memset_d32 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+    let size = Unsigned.Size_t.of_int length in
     check "cu_memset_d32"
     @@ with_live_memory ~func:"Deviceptr.memset_d32"
          [ ("ptr", allocation) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-           Cuda.cu_memset_d32 ptr v @@ Unsigned.Size_t.of_int length)
+         (fun () -> Cuda.cu_memset_d32 ptr v size)
 end
 
 module Host_memory = struct
@@ -2795,13 +2819,12 @@ module Stream = struct
 
   let memcpy_H_to_D_at ~dst_offset ~dst:(Deviceptr { ptr; _ } as dst) ~(src : unit Ctypes.ptr)
       ~size_in_bytes stream =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int dst_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_H_to_D_async"
-    @@ with_live_memory ~func:"Stream.memcpy_H_to_D"
+    @@ with_live_memory_on stream ~func:"Stream.memcpy_H_to_D"
          [ ("dst", dst) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int dst_offset) in
-           with_live_stream ~func:"Stream.memcpy_H_to_D_unsafe" stream
-           @@ Cuda.cu_memcpy_H_to_D_async ptr src (Unsigned.Size_t.of_int size_in_bytes))
+         (Cuda.cu_memcpy_H_to_D_async ptr src size)
 
   let memcpy_H_to_D_unsafe = memcpy_H_to_D_at ~dst_offset:0
 
@@ -2866,16 +2889,21 @@ module Stream = struct
     let i2u = Unsigned.UInt.of_int in
     let open Ctypes in
     let p = ptr in
+    let memory =
+      List.concat
+      @@ List.mapi
+           (fun i -> function
+             | Tensor ptr -> [ ("kernel (from 0) parameter " ^ Int.to_string i, ptr) ]
+             | Tensor_at { Deviceptr.base; _ } ->
+                 [ ("kernel (from 0) parameter " ^ Int.to_string i ^ " (base)", base) ]
+             | Int _ | Size_t _ | Single _ | Double _ -> [])
+           kernel_params
+    in
     let c_params =
-      List.mapi
-        (fun i -> function
-          | Tensor (Deviceptr { ptr; freed; _ }) ->
-              check_freed ~func:"Stream.launch_kernel"
-                [ ("kernel (from 0) parameter " ^ Int.to_string i, freed) ];
-              coerce (p uint64_t) (p void) @@ allocate uint64_t ptr
-          | Tensor_at { Deviceptr.base = Deviceptr { ptr; freed; _ }; offset_bytes } ->
-              check_freed ~func:"Stream.launch_kernel"
-                [ ("kernel (from 0) parameter " ^ Int.to_string i ^ " (base)", freed) ];
+      List.map
+        (function
+          | Tensor (Deviceptr { ptr; _ }) -> coerce (p uint64_t) (p void) @@ allocate uint64_t ptr
+          | Tensor_at { Deviceptr.base = Deviceptr { ptr; _ }; offset_bytes } ->
               let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset_bytes) in
               coerce (p uint64_t) (p void) @@ allocate uint64_t ptr
           | Int i -> coerce (p int) (p void) @@ allocate int i
@@ -2885,14 +2913,18 @@ module Stream = struct
         kernel_params
     in
     let c_kernel_params = c_params |> CArray.of_list (p void) in
+    let grid_dim_x = i2u grid_dim_x and grid_dim_y = i2u grid_dim_y in
+    let grid_dim_z = i2u grid_dim_z and block_dim_x = i2u block_dim_x in
+    let block_dim_y = i2u block_dim_y and block_dim_z = i2u block_dim_z in
+    let shared_mem_bytes = i2u shared_mem_bytes in
+    let params = CArray.start c_kernel_params in
+    let extra = coerce (p void) (p @@ ptr void) null in
     let status, origin =
       in_current_context stream (fun origin ->
-          with_live_stream ~func:"Stream.launch_kernel" stream (fun handle ->
-              Cuda.cu_launch_kernel_in kernel.Module.func (i2u grid_dim_x) (i2u grid_dim_y)
-                (i2u grid_dim_z) (i2u block_dim_x) (i2u block_dim_y) (i2u block_dim_z)
-                (i2u shared_mem_bytes) handle (CArray.start c_kernel_params)
-                (coerce (p void) (p @@ ptr void) null)
-                origin))
+          with_live_memory_on stream ~func:"Stream.launch_kernel" memory (fun handle ->
+              Cuda.cu_launch_kernel_in kernel.Module.func grid_dim_x grid_dim_y grid_dim_z
+                block_dim_x block_dim_y block_dim_z shared_mem_bytes handle stream.gate.closed
+                params extra origin))
     in
     (* Remembering [kernel] keeps the module (via [keep_module_alive]) from being unloaded both
        during this call -- destructuring the record earlier would let the GC collect it while
@@ -2915,13 +2947,13 @@ module Stream = struct
     | SINGLE_stream -> Unsigned.UInt.of_int64 cu_mem_attach_single
 
   let attach_mem stream (Deviceptr { ptr; _ } as allocation) length flag =
+    let length = Unsigned.Size_t.of_int length in
+    let flag = uint_of_attach_mem flag in
     check "cu_stream_attach_mem_async"
-    @@ with_live_memory ~func:"Stream.attach_mem"
+    @@ with_live_memory_on stream ~func:"Stream.attach_mem"
          [ ("ptr", allocation) ]
-         (fun () ->
-           with_live_stream ~func:"Stream.attach_mem" stream (fun handle ->
-               Cuda.cu_stream_attach_mem_async handle ptr (Unsigned.Size_t.of_int length)
-               @@ uint_of_attach_mem flag))
+         (fun handle ->
+           Cuda.cu_stream_attach_mem_async_open handle stream.gate.closed ptr length flag)
 
   let uint_of_cu_stream_flags ~non_blocking =
     let open Cuda_ffi.Types_generated in
@@ -3068,13 +3100,12 @@ module Stream = struct
 
   let memcpy_D_to_H_at ~(dst : unit Ctypes.ptr) ~src_offset ~src:(Deviceptr { ptr; _ } as src)
       ~size_in_bytes stream =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int src_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_D_to_H_async"
-    @@ with_live_memory ~func:"Stream.memcpy_D_to_H"
+    @@ with_live_memory_on stream ~func:"Stream.memcpy_D_to_H"
          [ ("src", src) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int src_offset) in
-           with_live_stream ~func:"Stream.memcpy_D_to_H_unsafe" stream
-           @@ Cuda.cu_memcpy_D_to_H_async dst ptr (Unsigned.Size_t.of_int size_in_bytes))
+         (Cuda.cu_memcpy_D_to_H_async dst ptr size)
 
   let memcpy_D_to_H_unsafe = memcpy_D_to_H_at ~src_offset:0
 
@@ -3084,59 +3115,51 @@ module Stream = struct
   let memcpy_D_to_D ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
       ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~src:(Deviceptr { ptr = src_ptr; _ } as src)
       stream =
+    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D_async" in
+    let dst_ptr = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+    let src_ptr = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_D_to_D_async"
-    @@ with_live_memory ~func:"Stream.memcpy_D_to_D"
+    @@ with_live_memory_on stream ~func:"Stream.memcpy_D_to_D"
          [ ("dst", dst); ("src", src) ]
-         (fun () ->
-           let size_in_bytes =
-             get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_D_to_D_async"
-           in
-           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
-           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
-           with_live_stream ~func:"Stream.memcpy_D_to_D" stream
-           @@ Cuda.cu_memcpy_D_to_D_async dst src (Unsigned.Size_t.of_int size_in_bytes))
+         (Cuda.cu_memcpy_D_to_D_async dst_ptr src_ptr size)
 
   (** Provide either both [kind] and [length], or just [size_in_bytes]. *)
   let memcpy_peer ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
       ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~dst_ctx
       ~src:(Deviceptr { ptr = src_ptr; _ } as src) ~src_ctx stream =
+    let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer_async" in
+    let dst_ptr = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
+    let src_ptr = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     check "cu_memcpy_peer_async"
-    @@ with_live_memory ~func:"Stream.memcpy_peer"
+    @@ with_live_memory_on stream ~func:"Stream.memcpy_peer"
          [ ("dst", dst); ("src", src) ]
-         (fun () ->
-           let size_in_bytes = get_size_in_bytes ?kind ?length ?size_in_bytes "memcpy_peer_async" in
-           let dst = Unsigned.UInt64.add dst_ptr (Unsigned.UInt64.of_int dst_offset) in
-           let src = Unsigned.UInt64.add src_ptr (Unsigned.UInt64.of_int src_offset) in
-           with_live_stream ~func:"Stream.memcpy_peer" stream
-           @@ Cuda.cu_memcpy_peer_async dst dst_ctx src src_ctx
-                (Unsigned.Size_t.of_int size_in_bytes))
+         (Cuda.cu_memcpy_peer_async dst_ptr dst_ctx src_ptr src_ctx size)
 
   let memset_d8 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length stream =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+    let size = Unsigned.Size_t.of_int length in
     check "cu_memset_d8_async"
-    @@ with_live_memory ~func:"Stream.memset_d8"
+    @@ with_live_memory_on stream ~func:"Stream.memset_d8"
          [ ("ptr", allocation) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-           with_live_stream ~func:"Stream.memset_d8" stream
-           @@ Cuda.cu_memset_d8_async ptr v (Unsigned.Size_t.of_int length))
+         (Cuda.cu_memset_d8_async ptr v size)
 
   let memset_d16 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length stream =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+    let size = Unsigned.Size_t.of_int length in
     check "cu_memset_d16_async"
-    @@ with_live_memory ~func:"Stream.memset_d16"
+    @@ with_live_memory_on stream ~func:"Stream.memset_d16"
          [ ("ptr", allocation) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-           with_live_stream ~func:"Stream.memset_d16" stream
-           @@ Cuda.cu_memset_d16_async ptr v (Unsigned.Size_t.of_int length))
+         (Cuda.cu_memset_d16_async ptr v size)
 
   let memset_d32 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length stream =
+    let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
+    let size = Unsigned.Size_t.of_int length in
     check "cu_memset_d32_async"
-    @@ with_live_memory ~func:"Stream.memset_d32"
+    @@ with_live_memory_on stream ~func:"Stream.memset_d32"
          [ ("ptr", allocation) ]
-         (fun () ->
-           let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
-           with_live_stream ~func:"Stream.memset_d32" stream
-           @@ Cuda.cu_memset_d32_async ptr v (Unsigned.Size_t.of_int length))
+         (Cuda.cu_memset_d32_async ptr v size)
 end
 
 module Mem_pool = struct
@@ -3324,6 +3347,8 @@ module Graph = struct
         graph : cu_graph;
         origin : origin; (* Of the captured stream. *)
         destroyed : atomic_bool;
+        closed : int Ctypes.ptr;
+            (* As [destroyed], for driver calls to test: see [unless_closed]. *)
         mutable captured_lifetimes : lifetime list;
             (* The [args_lifetimes] records of the operations captured into this graph (kernels
                retaining their modules, kernel parameters, device pointers): graph nodes reference
@@ -3337,6 +3362,7 @@ module Graph = struct
         exec : cu_graph_exec;
         origin : origin;
         destroyed : atomic_bool;
+        closed : int Ctypes.ptr;
         mutable captured_lifetimes : lifetime list;
       }
 
@@ -3379,8 +3405,9 @@ module Graph = struct
     if is_success status then stream.capture_baseline <- Some baseline;
     check "cu_stream_begin_capture" status
 
-  let destroy (Graph ({ graph; origin; destroyed; _ } as value)) =
+  let destroy (Graph ({ graph; origin; destroyed; closed; _ } as value)) =
     let was_destroyed = not (Atomic.compare_and_set destroyed false true) in
+    if not was_destroyed then Cuda.close_gate closed;
     let status = if was_destroyed then CUDA_SUCCESS else Cuda.cu_graph_destroy_of graph origin in
     (* Only after the driver call, which a reset could otherwise still precede. *)
     if is_ended origin then value.captured_lifetimes <- [];
@@ -3408,7 +3435,14 @@ module Graph = struct
       (fun () ->
         let keep_ctx_alive = find_context lookup in
         let result =
-          Graph { graph = !@graph; origin; destroyed = Atomic.make false; captured_lifetimes }
+          Graph
+            {
+              graph = !@graph;
+              origin;
+              destroyed = Atomic.make false;
+              closed = allocate int 0;
+              captured_lifetimes;
+            }
         in
         (* The closure is a GC root until [result] is finalized, so the owning context cannot be
            destroyed while the graph is alive. *)
@@ -3419,29 +3453,42 @@ module Graph = struct
           result;
         result)
 
-  let exec_destroy (Exec ({ exec; origin; destroyed; _ } as value)) =
+  let exec_destroy (Exec ({ exec; origin; destroyed; closed; _ } as value)) =
     let was_destroyed = not (Atomic.compare_and_set destroyed false true) in
+    if not was_destroyed then Cuda.close_gate closed;
     let status =
       if was_destroyed then CUDA_SUCCESS else Cuda.cu_graph_exec_destroy_of exec origin
     in
     if is_ended origin then value.captured_lifetimes <- [];
     if not was_destroyed then clean_up "cu_graph_exec_destroy" status
 
-  let instantiate (Graph { graph; origin; destroyed; captured_lifetimes }) =
-    check_freed ~func:"Graph.instantiate" [ ("graph", destroyed) ];
+  let instantiate (Graph { graph; origin; destroyed; closed; captured_lifetimes } as template) =
+    let args = [ ("graph", destroyed) ] in
+    check_freed ~func:"Graph.instantiate" args;
     let open Ctypes in
     let exec = allocate_n cu_graph_exec ~count:1 in
     let lookup = begin_lookup () in
     let status =
-      Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero lookup.made_in
+      Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero closed lookup.made_in
+      |> unless_closed ~func:"Graph.instantiate" args
     in
+    (* On the caller's last use, the graph's finalizer could otherwise destroy it during the
+       call. *)
+    keep_alive template;
     own_created "cu_graph_instantiate_with_flags" status
       ~release:(fun () ->
         clean_up "cu_graph_exec_destroy" (Cuda.cu_graph_exec_destroy_of !@exec origin))
       (fun () ->
         let keep_ctx_alive = find_context lookup in
         let result =
-          Exec { exec = !@exec; origin; destroyed = Atomic.make false; captured_lifetimes }
+          Exec
+            {
+              exec = !@exec;
+              origin;
+              destroyed = Atomic.make false;
+              closed = allocate int 0;
+              captured_lifetimes;
+            }
         in
         Gc.finalise
           (fun exec ->
@@ -3450,12 +3497,14 @@ module Graph = struct
           result;
         result)
 
-  let launch (Exec { exec; destroyed; _ } as exec_value) stream =
-    check_freed ~func:"Graph.launch" [ ("exec", destroyed) ];
+  let launch (Exec { exec; destroyed; closed; _ } as exec_value) stream =
+    let args = [ ("exec", destroyed); ("stream", stream.destroyed) ] in
+    check_freed ~func:"Graph.launch" args;
     let status, origin =
       in_current_context stream (fun origin ->
           with_live_stream ~func:"Graph.launch" stream (fun handle ->
-              Cuda.cu_graph_launch_in exec handle origin))
+              Cuda.cu_graph_launch_in exec closed handle stream.gate.closed origin)
+          |> unless_closed ~func:"Graph.launch" args)
     in
     (* Retaining [exec_value] until the stream synchronizes (mirroring [Stream.launch_kernel]'s
        argument retention) keeps the GC finalizer from destroying the executable graph — and,

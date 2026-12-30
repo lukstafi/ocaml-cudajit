@@ -43,6 +43,19 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     refusal by the driver creates nothing, so nothing is released. Any other call that succeeded
     keeps its effect when the hook raises.
 
+    A finalizer, and so its hook, can run during another call of this library. If it destroys there
+    the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem}, {!Graph.instantiate}
+    or {!Graph.launch} is using, that call either takes effect or raises {!Use_after_free}: the
+    driver never gets the destroyed handle. This is about hooks that run in the thread of the call.
+    It does not cover another thread that destroys the value at the same time.
+
+    The same holds for a {!Deviceptr.t} that the hook frees while it is an argument of a copy, of a
+    memset, of {!Stream.attach_mem}, or of {!Stream.launch_kernel} as a [Tensor] or [Tensor_at],
+    with one exception: right before the driver call there is a moment when a finalizer can still
+    run without an allocation of this library, for example since another domain asked for a
+    collection. {!Graph.launch} does not check the memory that its graph captured: the caller must
+    not free that before the last launch of the graph has finished.
+
     The hook can also change the current context. Unloading a module, releasing the delimited events
     of a stream, and the binding's own free of memory allocated on {!Stream.no_stream}, each need a
     particular context. They push it, release and pop it before the hook hears of these calls, in
