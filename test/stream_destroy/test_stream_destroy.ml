@@ -68,7 +68,8 @@ let test_nested_release () =
       match Stream.destroy stream with
       | () -> failwith "missing nested hook exception"
       | exception Nested -> ());
-  if !releases <> 1 || not !published then failwith "unsafe nested event release";
+  if !releases <> 1 then failwith "nested event release: not one release";
+  if not !published then failwith "nested event release: the hook finds the event unreleased";
   print_endline "nested event release: PASS"
 
 let test_refusal () =

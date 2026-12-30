@@ -56,13 +56,14 @@ new = 'List.iter (check "cu_event_destroy") destroyed;'
 
 [[mutant]]
 name = "Publish an event's release after the hook"
-red = "unsafe nested event release"
+red = "nested event release: the hook finds the event unreleased"
 file = "src/cuda.ml"
 old = 'let release_event event = Option.iter (check "cu_event_destroy") (destroy_unreleased event)'
 new = '''
 let release_event event =
-  check "cu_event_destroy" CUDA_SUCCESS;
-  ignore (destroy_unreleased event)'''
+  Fun.protect
+    ~finally:(fun () -> ignore (destroy_unreleased event))
+    (fun () -> check "cu_event_destroy" CUDA_SUCCESS)'''
 
 [[mutant]]
 name = "The last exception wins"

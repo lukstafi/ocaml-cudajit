@@ -1434,9 +1434,10 @@ module Delimited_event : sig
       passes the event to the driver.
 
       Several threads, also of different domains, can use an event at the same time, and release it
-      by synchronizing it or its owner. It is destroyed once. The release waits for calls on the
-      event that other threads have in progress, and a call that comes after it finds the event
-      released. *)
+      by synchronizing it or its owner. It is destroyed once. The release waits for the driver calls
+      on the event that other threads have in progress, but not for the {!cuda_call_hook} of these:
+      it can still run once the event is destroyed. A call that comes after the release finds the
+      event released. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
