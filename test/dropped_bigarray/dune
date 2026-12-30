@@ -1,0 +1,6 @@
+(test
+ (name test_dropped_bigarray)
+ (libraries cudajit.cuda test_support)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))

@@ -567,8 +567,9 @@ module Deviceptr : sig
   (** Copies the bigarray (or its interval) into the device memory. [host_offset] and [length] are
       in numbers of elements. [dst_offset] is a device-side byte offset into [dst] (default 0),
       letting the copy target a sub-region of a larger allocation; when [length] is not given the
-      copied size is reduced by [dst_offset] so it does not write past the end of [dst]. See
-      {!memcpy_H_to_D_unsafe}. *)
+      copied size is reduced by [dst_offset] so it does not write past the end of [dst]. The
+      bigarray is kept alive until the driver call returns, which is as long as the copy uses it.
+      See {!memcpy_H_to_D_unsafe}. *)
 
   val alloc_and_memcpy : ('a, 'b, 'c) Bigarray.Genarray.t -> t
   (** Combines {!mem_alloc} and {!memcpy_H_to_D}. *)
@@ -592,7 +593,8 @@ module Deviceptr : sig
       [src.(host_offset .. host_offset + length)]. [src_offset] is a device-side byte offset into
       [src] (default 0), letting the copy read from a sub-region of a larger allocation; when
       [length] is not given the copied size is reduced by [src_offset] so it does not read past the
-      end of [src]. See {!memcpy_D_to_H_unsafe}. *)
+      end of [src]. The bigarray is kept alive until the driver call returns, which is as long as
+      the copy uses it. See {!memcpy_D_to_H_unsafe}. *)
 
   val memcpy_D_to_D :
     ?kind:('a, 'b) Bigarray.kind ->
@@ -1014,7 +1016,18 @@ module Stream : sig
       [length] are in numbers of elements. [dst_offset] is a device-side byte offset into [dst]
       (default 0), letting the copy target a sub-region of a larger allocation; when [length] is not
       given the copied size is reduced by [dst_offset] so it does not write past the end of [dst].
-      See {!memcpy_H_to_D_unsafe}. *)
+      See {!memcpy_H_to_D_unsafe}.
+
+      The caller must keep the bigarray alive until the copy is done, for example until
+      {!synchronize} returns. The library keeps it only until the driver call returns, which can be
+      earlier. If a garbage collection frees the bigarray before the copy is done, the copy uses
+      freed memory, without an error. A variable in scope does not keep its value alive after its
+      last use: use the bigarray after the synchronization, for example with
+      [ignore (Sys.opaque_identity src)].
+
+      A copy captured into a graph, see {!Graph.begin_capture}, uses the bigarray's memory at each
+      launch of the graph. The graph does not retain the bigarray: keep it alive until the last
+      launch is done. *)
 
   (** Parameters to pass to a kernel. *)
   type kernel_param =
@@ -1093,7 +1106,8 @@ module Stream : sig
       how {!memcpy_H_to_D} reads [src.(host_offset .. host_offset + length)]. [src_offset] is a
       device-side byte offset into [src] (default 0), letting the copy read from a sub-region of a
       larger allocation; when [length] is not given the copied size is reduced by [src_offset] so it
-      does not read past the end of [src]. See {!memcpy_D_to_H_unsafe} and
+      does not read past the end of [src]. The caller must keep the bigarray alive for as long as
+      {!memcpy_H_to_D} says. See {!memcpy_D_to_H_unsafe} and
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga56f30236c7c5247f8e061b59d3268362}
        cuMemcpyDtoHAsync}. *)
 
@@ -1420,14 +1434,16 @@ end
 module Graph : sig
   type t
   (** A graph under construction (a template of work, not yet executable). The graph value retains
-      the OCaml-side resources of the operations captured into it (kernels — and through them their
-      modules — kernel parameters, device pointers), so a {!Stream.synchronize} of the capture
-      stream cannot free resources a replay still needs. See
+      the OCaml-side resources of the kernel launches captured into it (kernels — and through them
+      their modules — kernel parameters, device pointers), so a {!Stream.synchronize} of the capture
+      stream cannot free what a replayed launch still needs. It retains nothing for other captured
+      operations: the caller must keep the memory of a copy or a memset alive, on the host (see
+      {!Stream.memcpy_H_to_D}) and on the device. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html}
        CUgraph}. *)
 
   type exec
-  (** An instantiated, executable graph; retains the captured operations' resources like {!t}. See
+  (** An instantiated, executable graph; retains the captured launches' resources like {!t}. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html}
        CUgraphExec}. *)
 

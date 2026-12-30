@@ -1,0 +1,8 @@
+Deviceptr.memcpy_H_to_D: PASS
+Deviceptr.memcpy_H_to_D of an interval: PASS
+Deviceptr.memcpy_D_to_H: PASS
+Deviceptr.memcpy_D_to_H of an interval: PASS
+Stream.memcpy_H_to_D: PASS
+Stream.memcpy_H_to_D of an interval: PASS
+Stream.memcpy_D_to_H: PASS
+Stream.memcpy_D_to_H of an interval: PASS
