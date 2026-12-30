@@ -43,11 +43,12 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
 
     The hook can raise. If it does so after the driver created something, the constructor attempts
     to release the new resource immediately and propagates the hook's exception, even if the release
-    fails or its hook raises too. This holds for {!Context.create}, {!Context.get_primary},
-    {!Module.load_data_ex}, {!Deviceptr.mem_alloc}, {!Stream.create}, {!Stream.mem_alloc},
-    {!Event.create}, {!Delimited_event.record}, {!Graph.end_capture} and {!Graph.instantiate}. A
-    refusal by the driver creates nothing, so nothing is released. Any other call that succeeded
-    keeps its effect when the hook raises.
+    fails or its hook raises too. This holds for {!Context.get_primary}, {!Module.load_data_ex},
+    {!Deviceptr.mem_alloc}, {!Stream.create}, {!Stream.mem_alloc}, {!Event.create},
+    {!Delimited_event.record}, {!Graph.end_capture} and {!Graph.instantiate}. {!Context.create}
+    leaves the new context to its finalizer instead, since what the hook made in it can still use
+    it. A refusal by the driver creates nothing, so nothing is released. Any other call that
+    succeeded keeps its effect when the hook raises.
 
     A finalizer, and so its hook, can run during another call of this library. If it destroys there
     the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem}, {!Graph.instantiate}
@@ -398,10 +399,17 @@ module Context : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__CTX.html#group__cuda__ctx_1ga27a365aebb0eb548166309f58a1e8b8e}
        ctxDestroy}. Streams, events, modules and device memory created while this context is current
       retain the context value, so it is not finalized (and the CUDA context not destroyed) while
-      any of them is still alive.
+      any of them is still alive. This includes what {!cuda_call_hook} makes there when it hears of
+      the creation.
 
-      If {!cuda_call_hook} raises after the creation, destroying the context also pops it from the
-      stack, provided that the hook left it current. *)
+      It does not include what an unrelated finalizer, or its hook, makes there before that: a
+      finalizer can run right after the driver has made the context current, when the library does
+      not know the context yet. So do not make anything in the current context, or record an event
+      on {!Stream.no_stream}, from a finalizer or its hook that can run during this call. This is
+      not checked, and can crash the process once the context is destroyed.
+
+      If the hook raises then, the context is popped from the stack, provided that the hook left it
+      current. It is destroyed by its finalizer, once nothing that the hook made in it is alive. *)
 
   val get_flags : unit -> flags
   (** See
@@ -1080,8 +1088,9 @@ module Stream : sig
 
       Do not synchronize [no_stream], or use its delimited events, in several threads or domains at
       once, not even in different contexts: one could use an event that another is destroying. Do
-      not record an event on it from {!cuda_call_hook} during {!Context.create} either: the event
-      does not retain the new context. This is not checked, and can crash the process. *)
+      not record an event on it from a finalizer, or its hook, that can run during {!Context.create}
+      either: the event may not retain the new context, as described there. This is not checked, and
+      can crash the process. *)
 
   val launch_kernel :
     Module.func ->

@@ -2,6 +2,13 @@
 
 ### Fixed
 
+- What `cuda_call_hook` makes in a new context when it hears of its creation by
+  `Context.create` keeps that context alive. The context could be destroyed under
+  a stream, an event, a module or memory made there, and the next synchronization
+  after a delimited event on `Stream.no_stream` crashed the process. If the hook
+  raises, `Context.create` now pops the context at once, and leaves it to its
+  finalizer to destroy it (#79).
+
 - The finalizer of an event from `Event.create` leaves the event alone while it is
   reachable. If another finalizer had stored the event, it was destroyed all the
   same, and the driver could get the destroyed event, which can crash the process.
@@ -138,7 +145,8 @@
   in `Context.create`, `Context.get_primary`, `Module.load_data_ex`,
   `Deviceptr.mem_alloc`, `Stream.mem_alloc`, `Event.create`,
   `Delimited_event.record`, `Graph.end_capture` and `Graph.instantiate`.
-  `Delimited_event.record` also destroys its event when recording fails.
+  `Delimited_event.record` also destroys its event when recording fails. Only a
+  context from `Context.create` is left to its finalizer: see #79 above.
   A hook that changes the current context or synchronizes the captured stream no
   longer makes these constructors retain the wrong context or drop the captured
   resources.

@@ -610,19 +610,17 @@ let exception_in_get_primary () =
     ignore (create_event n (fun () -> raise Exit))
   done
 
-(* Another finalizer raises at each allocation of [Context.create], once the hook has heard of the
-   new context. That must not stay current: nothing retains it, so a collection would destroy it
-   under what is made in it. An exception before the hook can still leave it current. *)
+(* Another finalizer raises at each allocation of [Context.create], once the driver has made the new
+   context. That must not stay current: nothing retains it, so a collection would destroy it under
+   what is made in it. An exception in the generated binding can still leave it current. *)
 let exception_in_context_create () =
   let caller = Context.create [] (Lazy.force device) in
   let interrupted = ref 0 in
   at_each_allocation (fun n ->
-      let heard = ref false in
-      let hook ~message ~status:_ = if message = "cu_ctx_create" then heard := true in
-      let raise_exit () = if !heard then raise Exit in
+      let raise_exit () = if Context.get_current () <> caller then raise Exit in
       let make () = Context.create [] (Lazy.force device) in
       let[@inline never] create () =
-        match with_hook hook (fun () -> at_allocation n raise_exit make) with
+        match at_allocation ~binding:false n raise_exit make with
         | reached, ctx -> (reached, unwind () = [ ctx; caller ])
         | exception Exit ->
             incr interrupted;

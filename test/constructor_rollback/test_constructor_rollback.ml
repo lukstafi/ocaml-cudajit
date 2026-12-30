@@ -137,8 +137,9 @@ let unseen f = with_hook (fun ~message:_ ~status:_ -> ()) f
 
 let test_contexts ctx device =
   let before = current () in
-  rolls_back "Context.create" ~call:"cu_ctx_create" ~expected:[ "cu_ctx_destroy" ] (fun () ->
-      Context.create [ Context.SCHED_AUTO ] device);
+  (* What the hook made can still use the context, so that waits for a collection. *)
+  rolls_back "Context.create" ~call:"cu_ctx_create" ~expected:[ "cu_ctx_pop_current" ]
+    ~later:[ "cu_ctx_destroy" ] (fun () -> Context.create [ Context.SCHED_AUTO ] device);
   verdict "Context.create leaves the previous context current" (current () = before);
   Context.set_current ctx;
   rolls_back "Context.get_primary" ~call:"cu_device_primary_ctx_retain"
