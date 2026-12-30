@@ -496,7 +496,8 @@ end
 type bigstring = (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Array1.t
 
 (** This module introduces the type of pointers into on-device global memory, and stream-independent
-    memory management functions. All functions from this module run synchronously. See:
+    memory management functions. The device can still be working on a copy or a memset when the call
+    returns: see {!Deviceptr.mem_free}. See:
     {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem}
      Memory Management}. *)
 module Deviceptr : sig
@@ -567,7 +568,21 @@ module Deviceptr : sig
       cleared before {!cuda_call_hook} runs, allowing a later call or the allocation's finalizer to
       retry. Finalizer errors are ignored. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
-       cuMemFree}. *)
+       cuMemFree}.
+
+      The caller must know that nothing uses the memory any more, since the library does not check
+      it. Every call that uses it, in any thread, must have returned. All work that uses it must
+      have finished, on every stream, launches of a graph included. No launch of a graph that
+      captured the memory may follow. A call can return before its work has finished, also a copy or
+      a memset of this module: {!Context.synchronize} waits for the work of the current context, and
+      {!Stream.synchronize} for that of a stream. {!Event.wait} is not enough, since no stream
+      orders this free.
+
+      This holds for memory from {!mem_alloc} and from {!Stream.mem_alloc}. CUDA documents that
+      [cuMemFree] does not synchronize for the latter, and that the caller must ensure that all
+      accesses have completed. For the former it says only that [cuMemFree] "may perform implicit
+      synchronization", which is no promise to wait. {!Stream.mem_free} has a rule of its own, since
+      it normally frees after the work of its stream. *)
 
   val memcpy_H_to_D_unsafe : dst:t -> src:unit Ctypes.ptr -> size_in_bytes:int -> unit
   (** See
