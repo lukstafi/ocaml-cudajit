@@ -26,3 +26,7 @@ Deviceptr.memcpy_peer, source: PASS
 Stream.memset_d8 of a global: PASS
 Deviceptr.memset_d8 of a global: PASS
 Module.get_global, stored by a finalizer: PASS
+Module.get_function, stored by a finalizer: PASS
+Deviceptr.mem_alloc, stored when its free is refused: PASS
+Stream.mem_alloc on no_stream, stored when its free is refused: PASS
+Stream.mem_alloc, stored when its free is refused: PASS

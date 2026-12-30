@@ -1,6 +1,8 @@
 (* An operation on the last use of a device pointer keeps it alive until its driver call has
    returned: a collection inside the operation does not free the memory. A failing case ends the
-   program, so run them one by one, giving the name, to see which ones fail. *)
+   program, so run them one by one, giving the name, to see which ones fail.
+
+   Also, a value that a finalizer has made reachable again keeps what it needs. *)
 open Cuda
 
 let source =
@@ -11,42 +13,90 @@ let compile () = Nvrtc.compile_to_ptx ~cu_src:source ~name:"touch" ~options:[] ~
 let load ptx = Module.load_data_ex ptx []
 let[@inline never] get_global ptx = fst (Module.get_global (load ptx) ~name:"counter")
 
-(* A finalizer makes the pointer to a global reachable again. The module must stay loaded for as
-   long as the pointer is stored, and be unloaded after that. *)
-let test_stored_by_finalizer name ptx =
-  (* Whether the driver accepted each unload, latest first. *)
-  let unloads = ref [] in
+(* A finalizer makes the value from [make] reachable again. What the driver call [release] ends must
+   stay for as long as the value is stored, and be released after that. [during] runs the drop and
+   the collection that stores the value, and [use] uses it then. *)
+let test_stored_by_finalizer ?(during = fun collect -> collect ()) ?(use = ignore) name ~release
+    make =
+  (* Whether the driver accepted each release, latest first. *)
+  let releases = ref [] in
   let hook ~message ~status =
-    if message = "cu_module_unload" then unloads := is_success status :: !unloads
+    if message = release then releases := is_success status :: !releases
   in
-  let stored = ref None in
-  let[@inline never] get_and_drop () =
-    Gc.finalise (fun ptr -> stored := Some ptr) (get_global ptx)
+  let held = ref None and stored = ref None in
+  let[@inline never] make_and_hold () =
+    let value = make () in
+    Gc.finalise (fun value -> stored := Some value) value;
+    held := Some value
   in
   let collect () =
     Gc.full_major ();
     Gc.full_major ()
   in
+  let[@inline never] check_stored () =
+    match !stored with
+    | None -> failwith (name ^ ": the value's own finalizer did not run")
+    | Some value ->
+        if !releases <> [] then failwith (name ^ ": " ^ release ^ " while the value was stored");
+        use value
+  in
   cuda_call_hook := Some hook;
-  get_and_drop ();
-  collect ();
-  let was_stored = Option.is_some !stored and early = !unloads <> [] in
+  make_and_hold ();
+  during (fun () ->
+      held := None;
+      collect ());
+  check_stored ();
   stored := None;
   collect ();
   cuda_call_hook := None;
-  if not was_stored then failwith (name ^ ": the pointer's own finalizer did not run");
-  if early then failwith (name ^ ": the module was unloaded under its pointer");
-  if !unloads <> [ true ] then failwith (name ^ ": no single successful unload after the drop");
+  if !releases <> [ true ] then
+    failwith (name ^ ": no single successful " ^ release ^ " after the drop");
   Printf.printf "%s: PASS\n%!" name
+
+(* Runs [f] during a capture that the library does not know of, so its finalizers do not wait, and
+   the driver refuses their frees. *)
+let during_foreign_capture f =
+  let module Driver = Cuda_ffi.C.Functions in
+  let check message status =
+    if status <> Cuda_ffi.Bindings_types.CUDA_SUCCESS then failwith (message ^ " failed")
+  in
+  let stream = Ctypes.allocate_n Cuda_ffi.Bindings_types.cu_stream ~count:1 in
+  check "cuStreamCreate" (Driver.cu_stream_create_with_priority stream Unsigned.UInt.zero 0);
+  let stream = Ctypes.( !@ ) stream in
+  check "cuStreamBeginCapture"
+    (Driver.cu_stream_begin_capture stream Cuda_ffi.Bindings_types.CU_STREAM_CAPTURE_MODE_GLOBAL);
+  f ();
+  (* This also ends the capture, which the refusals can have invalidated. *)
+  check "cuStreamDestroy" (Driver.cu_stream_destroy stream)
+
+(* The same for a pointer to memory in a context of its own, when the driver refuses the free of the
+   library's finalizer. *)
+let test_refused_free name device alloc free =
+  let size_in_bytes = 32 in
+  let make () =
+    let own = Context.create [] device in
+    let ptr = alloc ~size_in_bytes in
+    ignore (Context.pop_current () : Context.t);
+    ignore (Sys.opaque_identity own);
+    ptr
+  in
+  let use ptr =
+    if Deviceptr.is_freed ptr then failwith (name ^ ": the driver did not refuse the free");
+    free ptr;
+    if not (Deviceptr.is_freed ptr) then failwith (name ^ ": the stored pointer was not freed")
+  in
+  test_stored_by_finalizer name ~release:"cu_ctx_destroy" ~during:during_foreign_capture ~use make
 
 let free_async = "cu_mem_free_async"
 
 (* The one case to run, if given. *)
 let only = if Array.length Sys.argv > 1 then Some Sys.argv.(1) else None
+let selected name = Option.fold only ~none:true ~some:(String.equal name)
 
 let () =
   init ();
-  let ctx = Context.get_primary (Device.get ~ordinal:0) in
+  let device = Device.get ~ordinal:0 in
+  let ctx = Context.get_primary device in
   Context.set_current ctx;
   let ptx = compile () in
   let kernel = Module.get_function (load ptx) ~name:"touch" in
@@ -76,7 +126,7 @@ let () =
       let ptr = make () in
       Test_support.collecting_at_allocations (fun () -> run ptr)
     in
-    if Option.fold only ~none:true ~some:(String.equal name) then (
+    if selected name then (
       cuda_call_hook := Some hook;
       let refusal =
         match run () with () -> None | exception Cuda_error { message; _ } -> Some message
@@ -154,8 +204,32 @@ let () =
       Stream.memset_d8 ptr zero8 ~length:16 stream);
   last_use_of_global "Deviceptr.memset_d8 of a global" "cu_memset_d8" (fun ptr ->
       Deviceptr.memset_d8 ptr zero8 ~length:16);
-  let name = "Module.get_global, stored by a finalizer" in
-  if Option.fold only ~none:true ~some:(String.equal name) then test_stored_by_finalizer name ptx;
+  let stored name test = if selected name then test name in
+  let release = "cu_module_unload" in
+  stored "Module.get_global, stored by a finalizer" (fun name ->
+      test_stored_by_finalizer name ~release (fun () -> get_global ptx));
+  stored "Module.get_function, stored by a finalizer" (fun name ->
+      test_stored_by_finalizer name ~release (fun () ->
+          Module.get_function (load ptx) ~name:"touch"));
+  stored "Deviceptr.mem_alloc, stored when its free is refused" (fun name ->
+      test_refused_free name device Deviceptr.mem_alloc Deviceptr.mem_free);
+  stored "Stream.mem_alloc on no_stream, stored when its free is refused" (fun name ->
+      test_refused_free name device
+        (fun ~size_in_bytes ->
+          let ptr = Stream.mem_alloc Stream.no_stream ~size_in_bytes in
+          Context.synchronize ();
+          ptr)
+        (Stream.mem_free Stream.no_stream));
+  (* The destruction of the stream leaves [cuMemFree] to the finalizer, which any capture
+     forbids. *)
+  stored "Stream.mem_alloc, stored when its free is refused" (fun name ->
+      test_refused_free name device
+        (fun ~size_in_bytes ->
+          let stream = Stream.create () in
+          let ptr = Stream.mem_alloc stream ~size_in_bytes in
+          Stream.destroy stream;
+          ptr)
+        Deviceptr.mem_free);
   (* The asynchronous copies used [host] and [kept]. The unloading of the kernel's module would look
      like that of a global's. *)
   ignore (Sys.opaque_identity (host, kept, kernel));

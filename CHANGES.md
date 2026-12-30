@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- A module stays loaded for as long as one of its functions is reachable, and the
+  context of memory from `Deviceptr.mem_alloc` or `Stream.mem_alloc` stays for as
+  long as the pointer is. If another finalizer had stored the function, its module
+  was unloaded. If one had stored the pointer and the driver refused to free the
+  memory, the context was destroyed (#93).
+
 - `Stream.mem_free Stream.no_stream` frees on the default stream of the context that
   the memory was made in, and leaves the current context as it was. It used the
   current context's default stream: if that was another one, the memory could be
