@@ -52,6 +52,8 @@ Two test categories:
 1. **GPU Tests** (`test/`): Full CUDA workflow tests requiring actual GPU hardware
 2. **No-GPU Tests** (`test_no_device/`): NVRTC compilation tests that can run without GPU
 
+What some GPU tests must catch is kept as deliberate breakages of `src/cuda.ml`, in `test/*/mutants.toml`. The head of `test/refused_free/mutants.toml` says how to run them.
+
 ## Dependencies
 
 - `ctypes` and `ctypes-foreign` for C bindings
