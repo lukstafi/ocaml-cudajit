@@ -1,0 +1,89 @@
+# Deliberate breakages of src/cuda.ml that test_stream_destroy must catch, each with the case that
+# must fail (`red`). From the root of the repository, on a machine with a CUDA GPU:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red '^Fatal error: exception' \
+#     --mutants test/stream_destroy/mutants.toml -- \
+#     dune exec test/stream_destroy/test_stream_destroy.exe
+#
+# The head of ../refused_free/mutants.toml says where the tool comes from, what its exit statuses
+# mean, and what to do when an edit no longer applies.
+
+[[mutant]]
+name = "Stop at the first deferred free that raises"
+red = "cu_mem_free hook: incomplete frees"
+file = "src/cuda.ml"
+old = '''
+attempt (fun () ->
+                  if drained then'''
+new = '''
+(fun step -> step ()) (fun () ->
+                  if drained then'''
+
+[[mutant]]
+name = "Contain only a Cuda_error of the synchronization"
+red = "cu_stream_synchronize hook: incomplete frees"
+file = "src/cuda.ml"
+old = '''
+attempt (fun () ->
+          let status = Cuda.cu_stream_synchronize_of stream.stream stream.origin in
+          if not (is_skipped status) then (
+            synchronized := status;
+            call_hook "cu_stream_synchronize" status));'''
+new = '''
+(try
+         let status = Cuda.cu_stream_synchronize_of stream.stream stream.origin in
+         if not (is_skipped status) then (
+           synchronized := status;
+           check "cu_stream_synchronize" status)
+       with Cuda_error _ -> ());'''
+
+[[mutant]]
+name = "Keep the flag set after a refused deferred free"
+red = "refusal must clear one flag before the hook"
+file = "src/cuda.ml"
+old = 'if drained then Deviceptr.free_marked allocation'
+new = '''
+if drained then
+                    let (Deviceptr { ptr; origin; _ }) = allocation in
+                    clean_up "cu_mem_free" (Cuda.cu_mem_free_of ptr origin)'''
+
+[[mutant]]
+name = "Stop at an exception from the context lookup"
+red = "cu_stream_get_ctx hook: incomplete event release"
+file = "src/cuda.ml"
+old = 'report "cu_stream_get_ctx" status;'
+new = 'Option.iter (check "cu_stream_get_ctx") status;'
+
+[[mutant]]
+name = "Stop at an exception from an event's release"
+red = "cu_event_destroy hook: incomplete event release"
+file = "src/cuda.ml"
+old = 'List.iter (fun status -> report "cu_event_destroy" (Some status)) destroyed;'
+new = 'List.iter (check "cu_event_destroy") destroyed;'
+
+[[mutant]]
+name = "Publish an event's release after the hook"
+red = "unsafe nested event release"
+file = "src/cuda.ml"
+old = 'let release_event event = Option.iter (check "cu_event_destroy") (destroy_unreleased event)'
+new = '''
+let release_event event =
+  if not event.is_released then
+    let status = Cuda.cu_event_destroy_of event.event event.origin in
+    Fun.protect
+      ~finally:(fun () -> if is_success status || is_skipped status then mark_released event)
+      (fun () -> clean_up "cu_event_destroy" status)'''
+
+[[mutant]]
+name = "The last exception wins"
+red = "cu_mem_free hook: wrong exception"
+file = "src/cuda.ml"
+old = 'if !first_error = None then first_error := Some'
+new = 'first_error := Some'
+
+[[mutant]]
+name = "Raise without the saved backtrace"
+red = "cu_mem_free hook: lost original backtrace"
+file = "src/cuda.ml"
+old = 'Some (exn, bt) -> Printexc.raise_with_backtrace exn bt'
+new = 'Some (exn, _) -> raise exn'

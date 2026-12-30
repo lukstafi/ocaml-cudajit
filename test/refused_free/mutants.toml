@@ -1,0 +1,88 @@
+# Deliberate breakages of src/cuda.ml that test_refused_free must catch, each with the case that
+# must fail (`red`). Run them after a change to the test or to the code that it covers. From the root
+# of the repository, on a machine with a CUDA GPU:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red '^Fatal error: exception' \
+#     --mutants test/refused_free/mutants.toml -- dune exec test/refused_free/test_refused_free.exe
+#
+# <ludics> is a clone of https://github.com/lukstafi/ludics (commit 9f242cfd works). The tool needs
+# Python 3.12 or newer. It breaks copies of the working tree, never the tree itself; a file that git
+# does not track is not in the copies.
+#
+# Exit 0: the test passes on the unbroken code, and each breakage fails it in the named case. Exit 1:
+# a breakage was not caught there. Exit 125: nothing was tested, for example because an `old` text is
+# not in src/cuda.ml exactly once. Then update that edit so that it breaks the same thing again;
+# don't delete it. With --check-mutants in place of --mutants the tool only checks that every edit
+# applies, which needs no GPU.
+
+[[mutant]]
+name = "Default-stream finalizer lets the hook's exception escape"
+red = "Stream.mem_free on the default stream finalizer retry: finalizer raised"
+edits = [
+  { file = "src/cuda.ml", old = 'let report message = Option.iter (finalize (check message)) in', new = '''
+let report message =
+    Option.iter (fun status -> try check message status with Cuda_error _ -> ())
+  in''' },
+  { file = "src/cuda.ml", old = 'finalize free_dropped allocation;', new = '(try free_dropped allocation with Cuda_error _ -> ());' },
+]
+
+[[mutant]]
+name = "Deviceptr finalizer lets Cuda_error escape"
+red = "Deviceptr.mem_free finalizer refusal: finalizer raised"
+file = "src/cuda.ml"
+old = 'finalize mem_free result;'
+new = '(try mem_free result with Cuda_error _ as exn -> raise exn | _ -> ());'
+
+[[mutant]]
+name = "Default-stream finalizer lets Cuda_error escape"
+red = "Stream.mem_free on the default stream finalizer refusal: finalizer raised"
+edits = [
+  { file = "src/cuda.ml", old = 'let report message = Option.iter (finalize (check message)) in', new = '''
+let report message =
+    Option.iter (fun status ->
+        try check message status with Cuda_error _ as exn -> raise exn | _ -> ())
+  in''' },
+  { file = "src/cuda.ml", old = 'finalize free_dropped allocation;', new = '(try free_dropped allocation with Cuda_error _ as exn -> raise exn | _ -> ());' },
+]
+
+[[mutant]]
+name = "Default-stream finalizer skips the free"
+red = "Stream.mem_free on the default stream finalizer retry: cu_mem_free_async reported"
+file = "src/cuda.ml"
+old = '(free, free, fun () -> find_context lookup)'
+new = '(free, ignore, fun () -> find_context lookup)'
+
+[[mutant]]
+name = "Destroyed-stream finalizer skips the free"
+red = "Stream.mem_free after stream destruction finalizer retry: cu_mem_free reported"
+file = "src/cuda.ml"
+old = '| Drained | Undrained -> Deviceptr.free_marked allocation'
+new = '| Drained | Undrained -> if not finalizer then Deviceptr.free_marked allocation'
+
+[[mutant]]
+name = "Deviceptr.mem_free drops the wrapper"
+red = "Deviceptr.mem_free finalizer retry: finalized during the refusal hook"
+file = "src/cuda.ml"
+old = 'if Atomic.compare_and_set freed false true then free_marked allocation'
+new = '''
+if Atomic.compare_and_set freed false true then
+      clean_up "cu_mem_free" (free_unreported allocation)'''
+
+[[mutant]]
+name = "Stream.mem_free drops the wrapper on the default stream"
+red = "Stream.mem_free on the default stream finalizer retry: finalized during the refusal hook"
+file = "src/cuda.ml"
+old = '| status -> Deviceptr.check_free allocation "cu_mem_free_async" status'
+new = '''
+| status ->
+          if not (is_success status) then Atomic.set freed false;
+          check "cu_mem_free_async" status'''
+
+[[mutant]]
+name = "Stream.mem_free drops the wrapper after stream destruction"
+red = "Stream.mem_free after stream destruction finalizer retry: finalized during the refusal hook"
+file = "src/cuda.ml"
+old = '| Drained | Undrained -> Deviceptr.free_marked allocation'
+new = '''
+| Drained | Undrained ->
+                clean_up "cu_mem_free" (Deviceptr.free_unreported allocation)'''
