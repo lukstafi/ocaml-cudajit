@@ -36,7 +36,10 @@ val is_success : result -> bool
 
 val cuda_call_hook : (message:string -> status:result -> unit) option ref
 (** The functions called before and after every {!Cuda_ffi.Bindings.Functions} call. [message] is
-    the snake-case variant of the corresponding CUDA function name.
+    the snake-case variant of the corresponding CUDA function name. [status] is what the call
+    returned, except that a query of an event or a stream ([cuEventQuery], [cuStreamQuery]) that the
+    driver answers with [CUDA_ERROR_NOT_READY] is reported as a success: the work is still pending,
+    which is no error.
 
     The hook can raise. If it does so after the driver created something, the constructor attempts
     to release the new resource immediately and propagates the hook's exception, even if the release
@@ -1284,7 +1287,8 @@ module Stream : sig
 
   val total_unreleased_unfinished_delimited_events : t -> int * int * int
   (** Debug information about delimited events carried by the stream: total, unreleased (i.e. not
-      destroyed), unfinished. *)
+      destroyed), unfinished. An event is unfinished while {!Delimited_event.query} returns [false],
+      that is, while work it captured is still pending. *)
 
   val get_total_live_streams : unit -> int
   (** The total non-garbage-collected streams across all devices. *)

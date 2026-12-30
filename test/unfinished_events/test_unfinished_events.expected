@@ -1,0 +1,5 @@
+no events: total 0, unreleased 0, unfinished 0
+one released, one finished, two pending: total 4, unreleased 3, unfinished 2
+queries reported: 5, as successes: 5
+one released, three finished: total 4, unreleased 3, unfinished 0
+after Stream.synchronize: total 0, unreleased 0, unfinished 0
