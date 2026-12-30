@@ -1,0 +1,9 @@
+(test
+ (name test_stream_domains)
+ (libraries cudajit.cuda cudajit.nvrtc unix)
+ (modes native)
+ ; OCaml 4.14 has no [Domain].
+ (enabled_if
+  (and
+   (>= %{ocaml_version} 5.0)
+   (<> %{env:CUDAJIT_NO_GPU=false} true))))

@@ -1,0 +1,54 @@
+# Deliberate breakages of the library that test_stream_domains must catch, each with the case
+# that must fail (`red`). From the root of the repository, on a machine with a CUDA GPU and OCaml 5:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red '^Fatal error: exception' \
+#     --mutants test/stream_domains/mutants.toml -- \
+#     dune exec test/stream_domains/test_stream_domains.exe
+#
+# The head of ../refused_free/mutants.toml says where the tool comes from, what its exit statuses
+# mean, and what to do when an edit no longer applies.
+#
+# Not listed, since most of its runs end by a signal and print no `red` line: cudajit_cuMemFreeAsync_of
+# reads `closed` with the lock held, but makes the driver call without it.
+
+[[mutant]]
+name = "A free ignores that the stream is closed"
+red = "no free was deferred"
+file = "cuda_ffi/cudajit_origin.h"
+old = 'if (*closed) {'
+new = 'if (0) {'
+
+[[mutant]]
+name = "A free that finds the stream closed does not wait for the synchronization"
+red = "a free before the stream was synchronized"
+file = "src/cuda.ml"
+old = '''
+          in
+          defer ()
+      | status when'''
+new = '''
+          in
+          ignore defer;
+          Deviceptr.free_marked allocation
+      | status when'''
+
+[[mutant]]
+name = "The deferred frees are dropped"
+red = "a deferred free is lost"
+file = "src/cuda.ml"
+old = 'if drained then Deviceptr.free_marked allocation'
+new = 'if drained then ignore allocation'
+
+[[mutant]]
+name = "Deferring a free is not atomic"
+red = "frees of 200"
+file = "src/cuda.ml"
+old = '''
+                if
+                  not
+                    (Atomic.compare_and_set gate.deferred_frees old (Deferred (allocation :: ptrs)))
+                then defer ()'''
+new = '''
+                ignore old;
+                if false then defer ();
+                Atomic.set gate.deferred_frees (Deferred (allocation :: ptrs))'''
