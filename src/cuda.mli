@@ -995,8 +995,9 @@ module Stream : sig
       not release it. Until then it also keeps the context of the launch alive.
       {!Device.primary_ctx_reset} releases what was launched in the primary context.
 
-      Delimited events are not told apart by context: synchronizing [no_stream] in any context
-      releases those recorded on it in every context, even if their work is pending. *)
+      A delimited event on it belongs to the context it was recorded in. Synchronizing that context
+      releases it. Synchronizing another one releases it only if a query finds its work finished, so
+      an event does not stay for good in a context that is no longer used. *)
 
   val launch_kernel :
     Module.func ->
@@ -1160,12 +1161,13 @@ module Stream : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga15e49dd91ec15991eb7c0a741beb7dad}
        cuStreamSynchronize}.
 
-      It then releases the delimited events recorded on the stream before the call. The caller's
-      current context stays current, also when the stream belongs to another one. If
-      {!cuda_call_hook} raises during the release, or the driver refuses to destroy an event, the
-      remaining events are still released, and the first exception is raised at the end. An event
-      that was not destroyed, for this reason or because the driver refused to make the stream's
-      context current, stays with the stream until the next synchronization. *)
+      It then releases the delimited events recorded on the stream before the call, except for the
+      unfinished ones of other contexts on {!no_stream}, as described there. The caller's current
+      context stays current, also when the stream belongs to another one. If {!cuda_call_hook}
+      raises during the release, or the driver refuses to destroy an event, the remaining events are
+      still released, and the first exception is raised at the end. An event that was not destroyed,
+      for this reason or because the driver refused to make the stream's context current, stays with
+      the stream until the next synchronization. *)
 
   val memset_d8 : ?offset:int -> Deviceptr.t -> Unsigned.uchar -> length:int -> t -> unit
   (** [offset] is a device-side byte offset into [Deviceptr.t] (default 0), letting the memset
@@ -1319,8 +1321,8 @@ module Delimited_event : sig
       creation, and gets released (using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
        cuEventDestroy}) when either it or its owner are synchronized (or if neither happens, when it
-      is garbage-collected). It keeps its owner alive until it is released, and the context it was
-      recorded in. *)
+      is garbage-collected). For an event on {!Stream.no_stream}, see there which synchronizations
+      count. It keeps its owner alive until it is released, and the context it was recorded in. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
