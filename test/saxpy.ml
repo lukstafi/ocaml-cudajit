@@ -63,10 +63,12 @@ let () =
       ];
     Cu.Context.synchronize ();
     Cu.Deviceptr.memcpy_D_to_H ~dst:hOut ~src:dOut ();
-    (* For testing reproducibility, synchronize garbage collection. Two collections: the context
-       stays reachable while the module is resurrected for its own finalizer, so its release can
-       come one major cycle later (it does on OCaml 5.3). *)
-    ignore (Sys.opaque_identity context);
+    (* For testing reproducibility, synchronize garbage collection. The module leaves the minor heap
+       first: a minor collection would unload it before the memory is freed, a major one does so
+       after that. Two major collections: the finalizers of the module and of the memory retain the
+       context, so its release can come one major cycle later. *)
+    Gc.minor ();
+    ignore (Sys.opaque_identity (context, kernel));
     Gc.full_major ();
     Gc.full_major ();
     Format.set_margin 110;

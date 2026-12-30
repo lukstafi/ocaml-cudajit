@@ -537,6 +537,10 @@ module Deviceptr : sig
       {{:https://stackoverflow.com/questions/70767180/cumemallocing-memory-in-one-cuda-context-and-freeing-it-in-another-why-does}
        without needing to set the proper context}.
 
+      The pointer retains the context it was made in for as long as the pointer is reachable. So it
+      stays usable if a finalizer of the caller's has made it reachable again and the driver refused
+      the free of the binding's finalizer, which is not repeated: call {!mem_free} then.
+
       If {!cuda_call_hook} raises after the allocation, the memory is freed immediately. If the
       driver refuses that free, a finalizer retries it. *)
 
@@ -828,7 +832,7 @@ module Module : sig
 
   val get_function : t -> name:string -> func
   (** The returned function retains the module, so the module is not finalized (unloaded) while the
-      function is still in use. See
+      function is reachable, even if a finalizer of the caller's has made it reachable again. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MODULE.html#group__cuda__module_1gaa52be009b0d4045811b30c965e1cb2cf}
        cuModuleGetFunction}. *)
 
@@ -972,8 +976,9 @@ module Stream : sig
       {!mem_free}, so also when the hook has destroyed the stream. If the driver refuses that free,
       a finalizer retries it.
 
-      An allocation on {!no_stream} retains the context it was made in. That context is made current
-      for the immediate free and for the finalizer's. *)
+      The pointer retains its context as that of {!Deviceptr.mem_alloc} does: the context of the
+      stream, or on {!no_stream} the one it was made in. The latter is made current for the
+      immediate free and for the finalizer's. *)
 
   val mem_free : t -> Deviceptr.t -> unit
   (** See

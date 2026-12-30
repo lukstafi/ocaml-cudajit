@@ -1453,6 +1453,10 @@ let sexp_of_stream
 (* To the compiler, flambda included, this is a use of [value] with unknown effects, which it
    neither removes nor moves before an earlier call. *)
 let keep_alive value = ignore (Sys.opaque_identity value)
+
+(* Keeps [needed] alive until [value] is unreachable for good. The closure of a [Gc.finalise] would
+   be gone after the first finalization, even if another finalizer stored [value]. *)
+let retain_for value needed = Gc.finalise_last (fun () -> keep_alive needed) value
 let freed_flags args = List.map (fun (arg, Deviceptr { freed; _ }) -> (arg, freed)) args
 
 (* Makes a driver call on the addresses of device pointers that have not been freed, given with the
@@ -2164,8 +2168,9 @@ module Deviceptr = struct
       let result =
         Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin; made_in = origin }
       in
-      (* The closure is a GC root until [result] is finalized, so the owning context cannot be
-         destroyed while the allocation is alive. *)
+      (* [result] stays valid if the driver refuses the finalizer's free, so that must not end the
+         hold on the context. *)
+      retain_for result keep_ctx_alive;
       Gc.finalise (finalize ~keep:keep_ctx_alive mem_free) result;
       result
     in
@@ -2330,7 +2335,7 @@ module Module = struct
     func : cu_function;
     keep_module_alive : t;
         (* Retains the module that owns [func], so [cuModuleUnload] cannot run while the function is
-           still in use (issue #13). The module's finalizer in turn retains the context. *)
+           reachable (issue #13). The module's finalizer in turn retains the context. *)
   }
   [@@warning "-69" (* [keep_module_alive] is never read: it exists only for retention. *)]
 
@@ -2580,10 +2585,13 @@ module Module = struct
         ~release:(fun () -> unload !@cu_mod)
         (fun () ->
           let keep_ctx_alive = find_context lookup in
-          let result = !@cu_mod in
-          (* The closure is a GC root until [result] is finalized, so the owning context cannot be
-             destroyed while the module is alive. *)
-          Gc.finalise (finalize ~keep:keep_ctx_alive unload) result;
+          (* Two OCaml values for one handle: the finalizer must not hold [result]. *)
+          let result = !@cu_mod and handle = !@cu_mod in
+          (* [finalise_last], since [Gc.finalise] would also unload the module of a function that
+             another finalizer has just stored. The closure is a GC root until then, so the owning
+             context cannot be destroyed while the module is alive. During a capture, [handle] is
+             what waits for a later collection. *)
+          Gc.finalise_last (fun () -> finalize ~keep:keep_ctx_alive unload handle) result;
           result)
     in
     (* The driver's JIT rejects PTX assembled by an nvrtc newer than the driver
@@ -2689,10 +2697,8 @@ module Module = struct
     let result =
       Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin; made_in = origin }
     in
-    (* The memory is the module's. The closure is a GC root until [result] is unreachable for good,
-       so the module cannot be unloaded while the pointer is alive. A [Gc.finalise] closure would be
-       gone after the first finalization, even if another finalizer stored the pointer. *)
-    Gc.finalise_last (fun () -> keep_alive module_) result;
+    (* The memory is the module's. *)
+    retain_for result module_;
     (result, !@size_in_bytes)
 
   type occupancy_flag = DISABLE_CACHING_OVERRIDE
@@ -2851,7 +2857,8 @@ module Stream = struct
       let result =
         Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin = endless; made_in }
       in
-      (* The closure retains the owning context, but not [stream]: see [free_gate]. *)
+      (* As in [Deviceptr.mem_alloc]. Neither closure holds [stream]: see [free_gate]. *)
+      retain_for result keep_ctx_alive;
       Gc.finalise (finalize ~keep:keep_ctx_alive free_dropped) result;
       result
     in
