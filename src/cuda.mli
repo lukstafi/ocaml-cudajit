@@ -849,7 +849,8 @@ module Module : sig
        cuModuleGetGlobal}.
 
       The memory belongs to the module. The pointer retains the module, so the module is not
-      finalized (unloaded) while the pointer is reachable. *)
+      finalized (unloaded) while the pointer is reachable, even if a finalizer of the caller's has
+      made it reachable again. *)
 
   (** How the occupancy calculator handles special cases; the empty flag list is
       [CU_OCCUPANCY_DEFAULT]. See
