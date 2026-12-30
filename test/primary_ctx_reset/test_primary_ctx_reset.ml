@@ -19,18 +19,23 @@ let with_hook hook f =
   cuda_call_hook := Some hook;
   Fun.protect ~finally:(fun () -> cuda_call_hook := previous) f
 
+(* An action of [at_allocation] can run between reading and writing the list, and add to it too. *)
+let rec add_to list item =
+  let old = Atomic.get list in
+  if not (Atomic.compare_and_set list old (item :: old)) then add_to list item
+
 (* The driver calls during [f] and a collection after it. A value of the primary context is left
    out: the driver counts these over a reset, so each is still released. *)
 let calls_of f =
-  let calls = ref [] in
+  let calls = Atomic.make [] in
   let hook ~message ~status =
     if message <> "cu_device_primary_ctx_release" then
-      calls := (if is_success status then message else message ^ " refused") :: !calls
+      add_to calls (if is_success status then message else message ^ " refused")
   in
   with_hook hook (fun () ->
       f ();
       collect ());
-  List.rev !calls
+  List.rev (Atomic.get calls)
 
 let expect_calls expected f =
   let calls = calls_of f in
@@ -758,6 +763,23 @@ let reset_after_launch () =
   expect "never after the launch" (!tested > 0);
   ignore (Sys.opaque_identity (created, !kept))
 
+(* [calls_of] has every call of an action that runs at an allocation, also at one of its hook. *)
+let calls_of_nested_action () =
+  let ctx = use_primary () in
+  at_each_allocation (fun n ->
+      let reached = ref false in
+      let calls =
+        calls_of (fun () ->
+            let synchronize () = Stream.synchronize Stream.no_stream in
+            reached := fst (at_allocation n Context.synchronize synchronize))
+      in
+      let nested = if !reached then [ "cu_ctx_synchronize" ] else [] in
+      expect
+        ("driver calls: " ^ String.concat "; " calls)
+        (List.sort compare calls = nested @ [ "cu_stream_synchronize" ]);
+      !reached);
+  ignore (Sys.opaque_identity ctx)
+
 (* A finalizer's hook resets the context at each allocation of a clean-up. *)
 let clean_up_interrupted make () =
   let kept = ref [ use_primary () ] in
@@ -1287,6 +1309,7 @@ let cases =
       reset_in_destroy "cu_ctx_push_current" [ "cu_ctx_pop_current"; "cu_event_destroy" ] );
     ("reset in a reset", reset_in_reset);
     ("reset after a launch", reset_after_launch);
+    ("driver calls of a nested action", calls_of_nested_action);
     ("reset in Stream.destroy", clean_up_interrupted stream_with_event);
     ("reset in Stream.mem_free", clean_up_interrupted default_stream_memory);
     ( "reset in Delimited_event.synchronize",
