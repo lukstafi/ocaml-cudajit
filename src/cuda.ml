@@ -1549,19 +1549,40 @@ let destroy_events ~report stream context events =
       report "cu_ctx_pop_current" (Some restored))
     released
 
-(* [completed] says nothing about an event of another context, which [no_stream] can have. Such an
-   event is released once its own work is finished: nobody may ever check its context again, and the
-   event keeps that alive. An error of the query is no failure of the caller's check, so the hook
-   hears of it but nothing is raised, and the event stays. *)
-let release_if_finished ~attempt ~report stream (event : delimited_event) =
-  if not event.is_released then (
-    let status = Cuda.cu_event_query_of event.event event.origin in
-    keep_alive event;
-    if not (is_skipped status) then (
+let same_context origin (event : delimited_event) =
+  Nativeint.equal (context_address origin) (context_address event.origin)
+
+(* For the events of other contexts, which [no_stream] can have: a check says nothing about them.
+   Such an event is released once its own work is finished, since nobody may ever check its context
+   again, and the event keeps that alive. An error of the query is no failure of the caller's check,
+   so the hook hears of it but nothing is raised, and the event stays. *)
+let release_finished ~attempt ~report stream events =
+  let queried =
+    List.filter_map
+      (fun (event : delimited_event) ->
+        if event.is_released then None
+        else
+          let status = Cuda.cu_event_query_of event.event event.origin in
+          Option.map (fun status -> (event, status)) (unless_ended status))
+      events
+  in
+  List.iter
+    (fun (_, status) ->
       attempt (fun () ->
           call_hook "cu_event_query"
-            (match status with CUDA_ERROR_NOT_READY -> CUDA_SUCCESS | status -> status));
-      if is_success status then destroy_events ~report stream event.origin [ event ]))
+            (match status with CUDA_ERROR_NOT_READY -> CUDA_SUCCESS | status -> status)))
+    queried;
+  let rec release = function
+    | [] -> ()
+    | (event : delimited_event) :: _ as events ->
+        let here, elsewhere = List.partition (same_context event.origin) events in
+        destroy_events ~report stream event.origin here;
+        release elsewhere
+  in
+  release
+    (List.filter_map
+       (fun (event, status) -> if is_success status then Some event else None)
+       queried)
 
 (* Every call is reported even if the hook raises or the driver refuses one, and the first exception
    is raised at the end. An event that was not destroyed stays with the stream, for the next
@@ -1569,11 +1590,11 @@ let release_if_finished ~attempt ~report stream (event : delimited_event) =
 let release_stream ~completed stream =
   release_lifetimes ~completed stream;
   forget_released stream;
-  let checked = context_address completed.checked_in in
+  (* A released event no longer retains its context, which must outlive the pushes and pops. *)
+  let owners = List.map (fun (event : delimited_event) -> event.owner) completed.events in
   let covered, others =
     List.filter (fun event -> not event.is_released) completed.events
-    |> List.partition (fun (event : delimited_event) ->
-        Nativeint.equal checked (context_address event.origin))
+    |> List.partition (same_context completed.checked_in)
   in
   attempt_all (fun attempt ->
       let report message = Option.iter (fun status -> attempt (fun () -> check message status)) in
@@ -1584,7 +1605,8 @@ let release_stream ~completed stream =
         report "cu_stream_get_ctx" status;
         if status = Some CUDA_SUCCESS then destroy_events ~report stream context covered
         else forget_released stream);
-      List.iter (release_if_finished ~attempt ~report stream) others)
+      release_finished ~attempt ~report stream others;
+      keep_alive owners)
 
 let no_stream =
   {

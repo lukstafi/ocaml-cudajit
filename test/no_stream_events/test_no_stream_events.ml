@@ -123,22 +123,37 @@ let () =
       | () -> failwith "the hook's exception was lost"
       | exception Failure message when message = "cu_event_query" -> ());
       expect "not released" (List.for_all Delimited_event.is_released events));
+  let destroyed = ref 0 in
+  let count_destroyed ~message ~status =
+    if message = "cu_ctx_destroy" && is_success status then incr destroyed
+  in
+  let[@inline never] record_in_dropped_context () =
+    let dropped = Context.create [] device in
+    let event = Delimited_event.record Stream.no_stream in
+    ignore (Context.pop_current ());
+    ignore (Sys.opaque_identity dropped);
+    event
+  in
   test "a dropped context" (fun () ->
-      let destroyed = ref 0 in
-      let hook ~message ~status =
-        if message = "cu_ctx_destroy" && is_success status then incr destroyed
-      in
-      let[@inline never] record_and_drop () =
-        let dropped = Context.create [] device in
-        ignore (Delimited_event.record Stream.no_stream);
-        ignore (Context.pop_current ());
-        ignore (Sys.opaque_identity dropped)
-      in
-      record_and_drop ();
-      with_hook hook (fun () ->
+      ignore (record_in_dropped_context ());
+      with_hook count_destroyed (fun () ->
           collect ();
           expect "an unreleased event lost its context" (!destroyed = 0);
           wait_until "released" (fun () -> unreleased () = 0) Context.synchronize;
           collect ();
           expect "the event keeps the context" (!destroyed = 1)));
+  test "a hook of the query that releases the event" (fun () ->
+      destroyed := 0;
+      let event = record_in_dropped_context () in
+      wait_until "finished" (fun () -> Delimited_event.query event) ignore;
+      let hook ~message ~status =
+        count_destroyed ~message ~status;
+        if message = "cu_event_query" then (
+          Delimited_event.synchronize event;
+          collect ();
+          expect "the context is gone during the release" (!destroyed = 0))
+      in
+      with_hook hook Context.synchronize;
+      with_hook count_destroyed collect;
+      expect "the released event keeps the context" (!destroyed = 1));
   ignore (Sys.opaque_identity (here, elsewhere, kernel, ptr))

@@ -9,3 +9,4 @@ event recorded in the hook of Stream.synchronize in the same context: PASS
 event recorded in the hook of Stream.synchronize in another context: PASS
 a raising hook of the query: PASS
 a dropped context: PASS
+a hook of the query that releases the event: PASS
