@@ -1,0 +1,10 @@
+a delimited event on no_stream, hook returns: PASS
+a delimited event on no_stream, hook raises: PASS
+a stream, hook returns: PASS
+a stream, hook raises: PASS
+an event, hook returns: PASS
+an event, hook raises: PASS
+a module, hook returns: PASS
+a module, hook raises: PASS
+memory, hook returns: PASS
+memory, hook raises: PASS

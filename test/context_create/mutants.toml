@@ -1,0 +1,29 @@
+# Deliberate breakages of `Context.create` that test_context_create must catch, each with the case that
+# must fail (`red`). The head of test/refused_free/mutants.toml says how to run them. Take this
+# directory's file and test, and --red ': FAIL$'.
+
+[[mutant]]
+name = "The hook runs before the context is registered"
+red = "a delimited event on no_stream, hook returns: FAIL"
+file = "src/cuda.ml"
+old = '''
+        let ctx = !@created in
+        register_context ctx;'''
+new = '''
+        call_hook "cu_ctx_create" status;
+        let ctx = !@created in
+        register_context ctx;'''
+
+[[mutant]]
+name = "The context is destroyed as soon as the hook raises"
+red = "a stream, hook raises: FAIL"
+file = "src/cuda.ml"
+old = 'quietly (fun () -> clean_up "cu_ctx_pop_current" (Cuda.cu_ctx_pop_current_if ctx)) ();'
+new = 'quietly destroy ctx;'
+
+[[mutant]]
+name = "The context stays current when the hook raises"
+red = "memory, hook raises: FAIL"
+file = "src/cuda.ml"
+old = 'quietly (fun () -> clean_up "cu_ctx_pop_current" (Cuda.cu_ctx_pop_current_if ctx)) ();'
+new = '();'

@@ -308,6 +308,14 @@ static inline CUresult cudajit_cuCtxPushCurrent_of(const uint64_t *origin) {
   return status;
 }
 
+/* Pops [context] if it is current, and otherwise returns CUDAJIT_ENDED. */
+static inline CUresult cudajit_cuCtxPopCurrent_if(CUcontext context) {
+  CUcontext current = NULL;
+  const CUresult status = cuCtxGetCurrent(&current);
+  if (status != CUDA_SUCCESS) return status;
+  return current == context ? cuCtxPopCurrent(&current) : CUDAJIT_ENDED;
+}
+
 /* For a constructor that also records the event. */
 static inline CUresult cudajit_cuEventRecordWithFlags_of(CUevent event, CUstream stream,
                                                          unsigned int flags,

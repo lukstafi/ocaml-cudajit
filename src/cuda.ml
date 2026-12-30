@@ -1780,8 +1780,8 @@ let lookups : cu_context list Atomic.t registry = Atomic.make []
    address, so one whose reference was given back after an exception would be found instead of one
    that still retains the context.
 
-   [Context.create] calls it where an exception still destroys the context, since the driver has
-   made that current. No other wrapper has its address. *)
+   [Context.create] calls it before the finalizer is attached, where an exception still destroys the
+   context, since the driver has made that current. No other wrapper has its address. *)
 let register_context (ctx : cu_context) =
   let address = Ctypes.raw_address_of_ptr @@ Ctypes.to_voidp ctx in
   ignore (register live_contexts address ctx : cu_context Weak.t);
@@ -1889,22 +1889,40 @@ module Context = struct
 
   let create (flags : flags) device =
     let open Ctypes in
-    let ctx = allocate_n cu_context ~count:1 in
+    let created = allocate_n cu_context ~count:1 in
     let open Unsigned.UInt in
     let flags = List.fold_left (fun flags flag -> Infix.(flags lor uint_of_flag flag)) zero flags in
-    let status = Cuda.cu_ctx_create ctx flags device in
-    own_created "cu_ctx_create" status
-      ~release:(fun () -> destroy !@ctx)
-      (fun () ->
-        let ctx = !@ctx in
+    let owned = ref None in
+    let status = Cuda.cu_ctx_create created flags device in
+    (* Unlike [own_created], this attaches the finalizer before the hook runs: what the hook makes
+       while the context is current has to find [ctx] to retain it. Boundary: what an unrelated
+       finalizer makes between the driver call and [register_context] does not find it. *)
+    try
+      if is_success status then (
+        let ctx = !@created in
         register_context ctx;
         (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. This
            does not wait for the end of a capture, since the driver allows it then. *)
         let addr = raw_address_of_ptr @@ to_voidp ctx in
-        Stdlib.Gc.finalise_last
-          (quietly (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
-          ctx;
-        ctx)
+        let finalizer =
+          quietly (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr)
+        in
+        (* No allocation from the finalizer on: an exception in between would destroy twice. *)
+        let result = Some ctx in
+        Stdlib.Gc.finalise_last finalizer ctx;
+        owned := result);
+      check "cu_ctx_create" status;
+      Option.get !owned
+    with exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      (match !owned with
+      | Some ctx ->
+          (* What the hook has made can still use the context. So this only takes it off the
+             caller's stack, and leaves its destruction to the finalizer. *)
+          quietly (fun () -> clean_up "cu_ctx_pop_current" (Cuda.cu_ctx_pop_current_if ctx)) ();
+          keep_alive ctx
+      | None -> if is_success status then quietly destroy !@created);
+      Printexc.raise_with_backtrace exn bt
 
   let get_flags () : flags =
     let open Ctypes in
