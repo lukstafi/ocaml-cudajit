@@ -2,6 +2,13 @@
 
 ### Fixed
 
+- The host copies `memcpy_H_to_D` and `memcpy_D_to_H` of `Deviceptr` and `Stream`
+  keep the bigarray alive until the driver call has returned. On its last use, a
+  garbage collection before the call could free the host memory, and a copy to
+  the host then wrote into it. The interface says how long the caller must keep
+  the bigarray for a `Stream` copy, and that a graph retains nothing for the
+  copies and memsets captured into it (#77).
+
 - The interface says how several threads or domains can use one `Stream.t`, and
   what they may do while one of them is in `Stream.destroy`: free the stream's
   memory, or destroy the stream too (#44).

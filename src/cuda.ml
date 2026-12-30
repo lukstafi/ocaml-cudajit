@@ -2010,6 +2010,8 @@ let host_ptr_at ~elem_bytes ?(host_offset = 0) arr =
     let base = get_ptr_not_managed ~reftyp:uint8_t arr in
     coerce (ptr uint8_t) (ptr void) (base +@ (host_offset * elem_bytes))
 
+(* [memcpy] must make the driver call before it returns, not when it is given a further argument:
+   the host address does not keep the bigarray alive, so this does, but only until then. *)
 let memcpy_H_to_D_impl ?host_offset ?length ?(dst_offset = 0) ~dst ~src memcpy =
   let full_size = Bigarray.Genarray.size_in_bytes src in
   let elem_bytes = Bigarray.kind_size_in_bytes @@ Bigarray.Genarray.kind src in
@@ -2031,8 +2033,10 @@ let memcpy_H_to_D_impl ?host_offset ?length ?(dst_offset = 0) ~dst ~src memcpy =
         let host = get_ptr_not_managed ~reftyp:uint8_t src in
         coerce (ptr uint8_t) (ptr void) @@ (host +@ (offset * elem_bytes))
   in
-  memcpy ~dst_offset ~dst ~src:host ~size_in_bytes
+  let () = memcpy ~dst_offset ~dst ~src:host ~size_in_bytes in
+  keep_alive src
 
+(* See [memcpy_H_to_D_impl] for what [memcpy] must do. *)
 let memcpy_D_to_H_impl ?host_offset ?length ?(src_offset = 0) ~dst ~src memcpy =
   let full_size = Bigarray.Genarray.size_in_bytes dst in
   let elem_bytes = Bigarray.kind_size_in_bytes @@ Bigarray.Genarray.kind dst in
@@ -2058,7 +2062,8 @@ let memcpy_D_to_H_impl ?host_offset ?length ?(src_offset = 0) ~dst ~src memcpy =
         let host = host +@ (offset * elem_bytes) in
         coerce (ptr uint8_t) (ptr void) host
   in
-  memcpy ~dst:host ~src_offset ~src ~size_in_bytes
+  let () = memcpy ~dst:host ~src_offset ~src ~size_in_bytes in
+  keep_alive dst
 
 let get_size_in_bytes ?kind ?length ?size_in_bytes provenance =
   match (size_in_bytes, kind, length) with
@@ -2829,8 +2834,10 @@ module Stream = struct
 
   let memcpy_H_to_D_unsafe = memcpy_H_to_D_at ~dst_offset:0
 
-  let memcpy_H_to_D ?host_offset ?length ?dst_offset ~dst ~src =
-    memcpy_H_to_D_impl ?host_offset ?length ?dst_offset ~dst ~src memcpy_H_to_D_at
+  let memcpy_H_to_D ?host_offset ?length ?dst_offset ~dst ~src stream =
+    memcpy_H_to_D_impl ?host_offset ?length ?dst_offset ~dst ~src
+      (fun ~dst_offset ~dst ~src ~size_in_bytes ->
+        memcpy_H_to_D_at ~dst_offset ~dst ~src ~size_in_bytes stream)
 
   type size_t = Unsigned.size_t
 
@@ -3109,8 +3116,10 @@ module Stream = struct
 
   let memcpy_D_to_H_unsafe = memcpy_D_to_H_at ~src_offset:0
 
-  let memcpy_D_to_H ?host_offset ?length ?src_offset ~dst ~src =
-    memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src memcpy_D_to_H_at
+  let memcpy_D_to_H ?host_offset ?length ?src_offset ~dst ~src stream =
+    memcpy_D_to_H_impl ?host_offset ?length ?src_offset ~dst ~src
+      (fun ~dst ~src_offset ~src ~size_in_bytes ->
+        memcpy_D_to_H_at ~dst ~src_offset ~src ~size_in_bytes stream)
 
   let memcpy_D_to_D ?kind ?length ?size_in_bytes ?(dst_offset = 0) ?(src_offset = 0)
       ~dst:(Deviceptr { ptr = dst_ptr; _ } as dst) ~src:(Deviceptr { ptr = src_ptr; _ } as src)
