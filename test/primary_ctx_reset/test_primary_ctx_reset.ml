@@ -1099,9 +1099,11 @@ let watched_exec () =
   (released, exec)
 
 (* The driver's reset waits for a running kernel, and meanwhile another thread collects. The
-   finalizers of one collection run in the reverse order of their attachment: that of [started], the
-   event's, that of [ended]. So the markers tell that finalizers started while the reset ran, and
-   that the library's clean-up of the event ended after it. They do not tell what it waited for. *)
+   [Gc.finalise_last] functions of one collection run in the reverse order of their attachment: that
+   of [started], the event's, that of [ended]. So the markers tell that finalizers started while the
+   reset ran, and that the library's clean-up of the event ended after it. They do not tell what it
+   waited for. The memory is dropped later: its finalizer is a [Gc.finalise] one, which would run
+   before all of these. *)
 let finalizers_during_reset () =
   let ctx = use_primary () in
   let kernel = Module.get_function (compile ()) ~name:"spin" in
@@ -1109,7 +1111,7 @@ let finalizers_during_reset () =
   let time () = Unix.gettimeofday () in
   let marker () =
     let marker = ref nan and finalized = ref nan in
-    Gc.finalise (fun _ -> finalized := time ()) marker;
+    Gc.finalise_last (fun () -> finalized := time ()) marker;
     (marker, finalized)
   in
   let[@inline never] make () =
@@ -1117,9 +1119,9 @@ let finalizers_during_reset () =
     let last, ended = marker () in
     let event = event () in
     let first, started = marker () in
-    (ref (Some (ptr, last, event, first)), started, ended)
+    (ref (Some ptr), ref (Some (last, event, first)), started, ended)
   in
-  let kept, started, ended = make () in
+  let memory, kept, started, ended = make () in
   let[@inline never] launch n =
     Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
       [ Stream.Tensor (Deviceptr.mem_alloc ~size_in_bytes); Stream.Int n ]
@@ -1139,6 +1141,8 @@ let finalizers_during_reset () =
   let finalize_all () =
     Thread.delay 0.3;
     kept := None;
+    collect ();
+    memory := None;
     collect ()
   in
   let hook ~message ~status:_ =

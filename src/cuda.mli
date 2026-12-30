@@ -1375,7 +1375,8 @@ module Event : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
        cuEventDestroy}. This is safe because the event resources are only released when the event
       completes, so waiting streams are not affected by the finalization. Note: I assume destroying
-      an event is safe without setting the proper context. *)
+      an event is safe without setting the proper context. The event's finalizer does not run while
+      the event is reachable, even if a finalizer of the caller's has made it reachable again. *)
 
   val elapsed_time : start:t -> end_:t -> float
   (** Returns (an upper bound on) elapsed time in milliseconds with a resolution of around 0.5
@@ -1421,7 +1422,11 @@ module Delimited_event : sig
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
        cuEventDestroy}) when either it or its owner are synchronized (or if neither happens, when it
       is garbage-collected). For an event on {!Stream.no_stream}, see there which synchronizations
-      count. It keeps its owner alive until it is released, and the context it was recorded in. *)
+      count. It keeps its owner alive until it is released, and the context it was recorded in.
+
+      If a finalizer of the caller's makes the event reachable again, the owner can have been
+      finalized with it, which destroys the event. {!is_released} is true then, and no call here
+      passes the event to the driver. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 

@@ -25,8 +25,16 @@ Deviceptr.memcpy_peer, destination: PASS
 Deviceptr.memcpy_peer, source: PASS
 Stream.memset_d8 of a global: PASS
 Deviceptr.memset_d8 of a global: PASS
+Event.query: PASS
+Event.synchronize: PASS
+Event.record: PASS
+Event.wait: PASS
+Event.elapsed_time, start: PASS
+Event.elapsed_time, end: PASS
 Module.get_global, stored by a finalizer: PASS
 Module.get_function, stored by a finalizer: PASS
+Event.create, stored by a finalizer: PASS
+Delimited_event.record, stored by a finalizer: PASS
 Deviceptr.mem_alloc, stored when its free is refused: PASS
 Stream.mem_alloc on no_stream, stored when its free is refused: PASS
 Stream.mem_alloc, stored when its free is refused: PASS
