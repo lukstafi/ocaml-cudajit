@@ -140,12 +140,17 @@ let () =
     Event.record event Stream.no_stream
   in
   let record () = record_on event in
+  (* Until its event is recorded, the hook cannot tell that a launch is pending. *)
+  let record_launch event =
+    record_on event;
+    if !freed > 0 then failwith (!running ^ ": released before the event is recorded")
+  in
   List.iter
     (fun (name, waits, check) ->
       let after_call = first_after_call check in
       test (name ^ " while the context changes") (fun n ->
           launch kernel Stream.no_stream (alloc ());
-          record ();
+          record_launch event;
           let began = pending () in
           let reached = switching ~first:ctx ~second:idle n check in
           (reached, 1, waits && began && n >= after_call)))
@@ -161,7 +166,7 @@ let () =
     let context, event, other =
       match launched_in with `Ctx -> (ctx, event, idle) | `Idle -> (idle, idle_event, ctx)
     in
-    in_context context (fun () -> record_on event);
+    in_context context (fun () -> record_launch event);
     in_context other (fun () -> Stream.synchronize Stream.no_stream)
   in
   let launched = ref false in
