@@ -1486,7 +1486,7 @@ module Graph : sig
       A capture is ended by {!end_capture}, also when that raises, by {!Stream.destroy} of the
       capturing stream, or by {!Device.primary_ctx_reset}.
 
-      This covers none of the following:
+      Waiting for the end of a capture covers none of the following:
       - Captures started by other code, not through this function.
       - A finalizer's release that has already started when a capture begins: on another thread, or
         because {!cuda_call_hook} begins the capture when it hears of a call of that release.

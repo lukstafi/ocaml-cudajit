@@ -61,8 +61,7 @@ then (
         List.iter (fun release -> release ()) releases))''' },
 ]
 
-# OCaml runs finalizers of the new domain in the middle of the release, which no finalizer started
-# there.
+# No finalizer is running on the new domain, so OCaml can run one there in the middle of the release.
 [[mutant]]
 name = "Releases run outside of the finalizer"
 red = "release overlapped by a collection"
