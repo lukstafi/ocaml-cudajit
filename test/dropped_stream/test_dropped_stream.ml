@@ -443,10 +443,11 @@ let () =
     (fun () ->
       destroy_capturing ();
       drop_ptr ());
+  (* The finalizer waits for the end of the capture, so the destruction has no free to report. *)
   test "allocation dropped during a refused synchronization" ~leaks:None
     ~accept:[ [ refused; destroy ] ]
     ~on_call:(fun message -> if message = sync then drop_ptr ())
-    destroy_refused;
+    destroy_capturing;
   (* Launches with another stream's allocation, and drops both during a capture. *)
   let[@inline never] drop_capturing ?(before_capture = ignore) other =
     let stream = Stream.create () in

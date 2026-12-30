@@ -1,0 +1,161 @@
+# Deliberate breakages of src/cuda.ml that test_capture_releases must catch, each with the case that
+# must fail (`red`). From the root of the repository, on a machine with a CUDA GPU:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red ': FAIL, ' \
+#     --mutants test/capture_releases/mutants.toml -- \
+#     dune exec test/capture_releases/test_capture_releases.exe
+#
+# The head of ../refused_free/mutants.toml says where the tool comes from, what its exit statuses
+# mean, and what to do when an edit no longer applies.
+
+[[mutant]]
+name = "Nothing is held"
+red = "GLOBAL, module and memory"
+file = "src/cuda.ml"
+old = '''
+if Atomic.get open_captures = 0 then (
+    quietly cleanup value;'''
+new = '''
+if true then (
+    quietly cleanup value;'''
+
+[[mutant]]
+name = "What is held is never released"
+red = "GLOBAL, module and memory"
+file = "src/cuda.ml"
+old = 'List.iter (fun release -> release ()) @@ List.rev @@ Atomic.exchange held_releases []'
+new = 'ignore (Atomic.exchange held_releases [])'
+
+[[mutant]]
+name = "A held release does not retain its context"
+red = "the context of a module outlives it"
+edits = [
+  { file = "src/cuda.ml", old = 'let rec finalize ~keep', new = 'let finalize ~keep' },
+  { file = "src/cuda.ml", old = 'add_to held_releases (fun () -> finalize ~keep cleanup value);', new = '''
+let rec release () =
+      if Atomic.get open_captures = 0 then quietly cleanup value
+      else add_to held_releases release
+    in
+    release ();''' },
+]
+
+[[mutant]]
+name = "A held release ignores a new capture"
+red = "a held release begins a capture"
+edits = [
+  { file = "src/cuda.ml", old = 'let rec finalize ~keep', new = 'let finalize ~keep' },
+  { file = "src/cuda.ml", old = 'add_to held_releases (fun () -> finalize ~keep cleanup value);', new = '''
+add_to held_releases (fun () ->
+        quietly cleanup value;
+        ignore (Sys.opaque_identity keep));''' },
+]
+
+[[mutant]]
+name = "The end of one capture ends all"
+red = "last of two captures"
+file = "src/cuda.ml"
+old = 'then Atomic.decr open_captures'
+new = 'then Atomic.set open_captures 0'
+
+[[mutant]]
+name = "A dropped capturing stream waits for itself"
+red = "only capture's stream collected"
+file = "src/cuda.ml"
+old = 'if Atomic.get stream.captures > 0 then quietly destroy stream'
+new = 'if false then quietly destroy stream'
+
+[[mutant]]
+name = "A stream's destruction does not end its capture"
+red = "capturing stream destroyed"
+file = "src/cuda.ml"
+old = '''
+discount_captures stream;
+          clean_up'''
+new = 'clean_up'
+
+[[mutant]]
+name = "A reset does not end the captures of its streams"
+red = "primary context reset"
+file = "src/cuda.ml"
+old = '''
+discount_captures stream;
+              release stream'''
+new = 'release stream'
+
+[[mutant]]
+name = "A reset leaves the releases waiting"
+red = "primary context reset"
+file = "src/cuda.ml"
+old = '''
+(* The reset can have ended the last capture. *)
+          run_held_releases ())'''
+new = '())'
+
+[[mutant]]
+name = "An invalidated capture stays open"
+red = "invalidated capture"
+file = "src/cuda.ml"
+old = 'CUDA_SUCCESS | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED |'
+new = 'CUDA_SUCCESS |'
+
+[[mutant]]
+name = "An unjoined capture stays open"
+red = "unjoined capture"
+file = "src/cuda.ml"
+old = 'CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | CUDA_ERROR_STREAM_CAPTURE_UNJOINED'
+new = 'CUDA_ERROR_STREAM_CAPTURE_INVALIDATED'
+
+[[mutant]]
+name = "A capture ended on the wrong thread stays open"
+red = "end refused on the wrong thread"
+file = "src/cuda.ml"
+old = '''
+| CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
+        discount'''
+new = '''
+->
+        discount'''
+
+[[mutant]]
+name = "Every refused end ends a capture"
+red = "begin overlapped by a refused end"
+file = "src/cuda.ml"
+old = "| _ -> (* The stream has no capture, or joined another stream's. *) ()"
+new = '| _ -> discount_capture stream'
+
+[[mutant]]
+name = "A refused begin leaves a capture counted"
+red = "begin refused"
+file = "src/cuda.ml"
+old = '''
+if not !began then (
+          discount_capture stream;'''
+new = '''
+if not !began then ('''
+
+[[mutant]]
+name = "The end and the stream's destruction both take the capture off"
+red = "end overlapped by the stream's destruction"
+file = "src/cuda.ml"
+old = '''
+->
+        discount_capture stream'''
+new = '''
+->
+        Atomic.decr stream.captures;
+        Atomic.decr open_captures'''
+
+[[mutant]]
+name = "What is held is released before the graph has an owner"
+red = "hook raised after the begin and after the end"
+file = "src/cuda.ml"
+old = 'Fun.protect ~finally:run_held_releases @@ fun () ->'
+new = 'run_held_releases ();'
+
+[[mutant]]
+name = "Contexts are held"
+red = "contexts are not held"
+edits = [
+  { file = "src/cuda.ml", old = '(quietly (fun () ->', new = '(finalize ~keep:() (fun () ->' },
+  { file = "src/cuda.ml", old = '(quietly release) ctx;', new = '(finalize ~keep:() release) ctx;' },
+]

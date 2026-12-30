@@ -70,13 +70,15 @@ let[@inline never] drop_during_capture capture alloc =
   Graph.begin_capture capture;
   ignore (Sys.opaque_identity ptr : Deviceptr.t)
 
-let test_refusal capture ~name ~message ~refusal alloc =
+(* The driver would refuse the finalizer's only attempt during the capture. *)
+let test_wait capture ~name ~message alloc =
   let calls = ref [] in
   with_free_hook message calls (fun () ->
       drop_during_capture capture alloc;
       collect name;
-      expect_calls name message calls [ refusal ]);
-  end_capture capture;
+      expect_calls name message calls [];
+      Graph.destroy (Graph.end_capture capture);
+      expect_calls name message calls [ "CUDA_SUCCESS" ]);
   Printf.printf "%s: PASS\n" name
 
 let () =
@@ -105,9 +107,7 @@ let () =
     (Stream.mem_free Stream.no_stream);
   test_retry capture ~name:"Stream.mem_free after stream destruction finalizer retry"
     ~message:"cu_mem_free" ~refusal:sync_refusal alloc_destroyed_stream (Stream.mem_free stream);
-  (* The driver retains these allocations until process exit. Run the refusal cases last. *)
-  test_refusal capture ~name:"Deviceptr.mem_free finalizer refusal" ~message:"cu_mem_free"
-    ~refusal:sync_refusal alloc_deviceptr;
-  test_refusal capture ~name:"Stream.mem_free on the default stream finalizer refusal"
-    ~message:"cu_mem_free_async" ~refusal:async_refusal alloc_default;
+  test_wait capture ~name:"Deviceptr.mem_free finalizer wait" ~message:"cu_mem_free" alloc_deviceptr;
+  test_wait capture ~name:"Stream.mem_free on the default stream finalizer wait"
+    ~message:"cu_mem_free_async" alloc_default;
   Stream.destroy capture

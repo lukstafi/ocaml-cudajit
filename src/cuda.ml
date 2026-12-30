@@ -144,7 +144,43 @@ let check_freed ~func args =
 
 (* Finalizers must never raise: a driver or hook exception would surface at an unrelated allocation,
    where there is no caller to handle it. *)
-let finalize cleanup value = try cleanup value with _ -> ()
+let quietly cleanup value = try cleanup value with _ -> ()
+
+(* Atomic, since a finalizer or its hook can use the same list at any allocation. *)
+let rec add_to list item =
+  let old = Atomic.get list in
+  if not (Atomic.compare_and_set list old (item :: old)) then add_to list item
+
+(* The captures that [Graph.begin_capture] started and that have not ended, on any thread and in any
+   mode, plus the attempts to start one that the driver has not answered: the sum of the [captures]
+   of all streams. Captures started by other code are unknown here. *)
+let open_captures = Atomic.make 0
+
+(* The releases that wait for [open_captures] to reach zero, latest first. *)
+let held_releases : (unit -> unit) list Atomic.t = Atomic.make []
+
+let run_held_releases () =
+  if Atomic.get open_captures = 0 then
+    List.iter (fun release -> release ()) @@ List.rev @@ Atomic.exchange held_releases []
+
+(* A finalizer's release, with what must stay reachable until it is done, such as the context.
+
+   During a capture the driver refuses to unload a module, to free memory, and to synchronize a
+   stream or destroy an executable graph, which mostly invalidates the capture too. A finalizer has
+   no second attempt, so the release waits. It waits for captures of every mode and thread: the
+   driver refuses to free memory of the default stream whichever thread is capturing in whichever
+   mode, and memory of a capturing stream that was allocated before the capture.
+
+   The release can run on another thread than the one that collected [value], with another current
+   context, so [cleanup] must not depend on that. *)
+let rec finalize ~keep cleanup value =
+  if Atomic.get open_captures = 0 then (
+    quietly cleanup value;
+    ignore (Sys.opaque_identity keep))
+  else (
+    add_to held_releases (fun () -> finalize ~keep cleanup value);
+    (* The last capture can have ended on another thread before this release was in the list. *)
+    run_held_releases ())
 
 (* For a cleanup whose every step must run: [steps] passes each to its argument, which catches what
    the step raises. The first exception is raised once all are done. *)
@@ -169,7 +205,7 @@ let own_created message status ~release own =
     own ()
   with exn ->
     let bt = Printexc.get_raw_backtrace () in
-    if is_success status then finalize release ();
+    if is_success status then quietly release ();
     ignore (Sys.opaque_identity own : unit -> _);
     Printexc.raise_with_backtrace exn bt
 
@@ -289,7 +325,9 @@ module Device = struct
               "cu_device_primary_ctx_retain";
               "cu_device_primary_ctx_reset";
               "cu_device_primary_ctx_release";
-            ])
+            ];
+          (* The reset can have ended the last capture. *)
+          run_held_releases ())
 
   let get_free_and_total_mem () =
     let open Ctypes in
@@ -1393,6 +1431,9 @@ type stream = {
          [args_lifetimes] from it on are the operations captured into the graph, and
          [Graph.end_capture] moves their retention onto the graph value (a stream synchronize must
          not release resources a graph replay still needs). *)
+  captures : int Atomic.t;
+      (* How many of [open_captures] are on this stream. A stream that joined another one's capture
+         through an event has none. *)
   destroyed : atomic_bool;
       (* Set exactly once, by whichever of [Stream.destroy] or the GC finalizer gets there first. It
          is set BEFORE the stream is drained: it means "destruction has started". *)
@@ -1407,6 +1448,7 @@ let sexp_of_stream
       keep_ctx_alive = _;
       origin = _;
       capture_baseline = _;
+      captures = _;
       destroyed;
       gate = _;
     } =
@@ -1529,11 +1571,6 @@ let release_event event = Option.iter (check "cu_event_destroy") (destroy_unrele
    driver call that starts later covers it. *)
 let next_serial = Atomic.make 0
 
-(* Atomic, since a finalizer or its hook can use the same stream at any allocation. *)
-let rec add_to list item =
-  let old = Atomic.get list in
-  if not (Atomic.compare_and_set list old (item :: old)) then add_to list item
-
 let rec retain_only pending list =
   let old = Atomic.get list in
   if not (Atomic.compare_and_set list old (List.filter pending old)) then retain_only pending list
@@ -1583,9 +1620,29 @@ let no_stream =
     keep_ctx_alive = None;
     origin = endless;
     capture_baseline = None;
+    captures = Atomic.make 0;
     destroyed = Atomic.make false;
     gate = open_gate ();
   }
+
+(* Before the driver call that begins a capture, after which a finalizer can already do harm. In
+   this order [open_captures] is never too low, whatever a finalizer takes off in between. *)
+let count_capture stream =
+  Atomic.incr open_captures;
+  Atomic.incr stream.captures
+
+(* Take one capture of the stream, or all of them, off the count. Whoever takes a capture off
+   [captures] takes it off [open_captures], so none is taken off twice when a finalizer or another
+   thread destroys the stream while its capture is being ended. The caller then has to call
+   [run_held_releases]. *)
+let rec discount_capture stream =
+  let captures = Atomic.get stream.captures in
+  if captures > 0 then
+    if Atomic.compare_and_set stream.captures captures (captures - 1) then Atomic.decr open_captures
+    else discount_capture stream
+
+let discount_captures stream =
+  ignore (Atomic.fetch_and_add open_captures (-Atomic.exchange stream.captures 0) : int)
 
 let same_context origin (event : delimited_event) =
   Nativeint.equal (context_address origin) (context_address event.origin)
@@ -1698,7 +1755,9 @@ let () =
       List.iter
         (fun (_, weak) ->
           match Weak.get weak 0 with
-          | Some stream when is_ended stream.origin -> release stream
+          | Some stream when is_ended stream.origin ->
+              discount_captures stream;
+              release stream
           | _ -> ())
         (Atomic.get live_streams)
 
@@ -1845,10 +1904,12 @@ module Context = struct
       (fun () ->
         let ctx = !@ctx in
         register_context ctx;
-        (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. *)
+        (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. Not
+           held during a capture: the driver allows it then, and it can pop the context stack of the
+           thread that runs it. *)
         let addr = raw_address_of_ptr @@ to_voidp ctx in
         Stdlib.Gc.finalise_last
-          (finalize (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
+          (quietly (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr))
           ctx;
         ctx)
 
@@ -1916,7 +1977,7 @@ module Context = struct
       own_created "cu_device_primary_ctx_retain" status ~release (fun () ->
           let ctx = !@ctx in
           (* [finalise_last]: see [register_context]. *)
-          Stdlib.Gc.finalise_last (finalize release) ctx;
+          Stdlib.Gc.finalise_last (quietly release) ctx;
           ctx)
     in
     register_context ctx;
@@ -1978,7 +2039,7 @@ end
    from one report hides neither the other reports nor an exception that the caller of this function
    is already handling. *)
 let release_in_context origin message ~refused ~ended release =
-  let report message = Option.iter (finalize (check message)) in
+  let report message = Option.iter (quietly (check message)) in
   let pushed, released = with_context origin release in
   let freed =
     match released with
@@ -2132,11 +2193,7 @@ module Deviceptr = struct
       let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin } in
       (* The closure is a GC root until [result] is finalized, so the owning context cannot be
          destroyed while the allocation is alive. *)
-      Gc.finalise
-        (fun result ->
-          finalize mem_free result;
-          ignore (Sys.opaque_identity keep_ctx_alive))
-        result;
+      Gc.finalise (finalize ~keep:keep_ctx_alive mem_free) result;
       result
     in
     (* The wrapper's finalizer retries a free that the driver refuses. *)
@@ -2554,11 +2611,7 @@ module Module = struct
           let result = !@cu_mod in
           (* The closure is a GC root until [result] is finalized, so the owning context cannot be
              destroyed while the module is alive. *)
-          Gc.finalise
-            (fun result ->
-              finalize unload result;
-              ignore (Sys.opaque_identity keep_ctx_alive))
-            result;
+          Gc.finalise (finalize ~keep:keep_ctx_alive unload) result;
           result)
     in
     (* The driver's JIT rejects PTX assembled by an nvrtc newer than the driver
@@ -2812,11 +2865,7 @@ module Stream = struct
       let keep_ctx_alive = find_context () in
       let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin = endless } in
       (* The closure retains the owning context, but not [stream]: see [free_gate]. *)
-      Gc.finalise
-        (fun allocation ->
-          finalize free_dropped allocation;
-          keep_alive keep_ctx_alive)
-        result;
+      Gc.finalise (finalize ~keep:keep_ctx_alive free_dropped) result;
       result
     in
     (* The hook can destroy [stream]. [mem_free] then frees without the dead handle. The wrapper's
@@ -3021,7 +3070,11 @@ module Stream = struct
         remember ~origin:stream.origin undrained_lifetimes (Atomic.get stream.args_lifetimes);
       attempt (fun () -> release_stream ~completed stream);
       attempt (fun () ->
-          clean_up "cu_stream_destroy" (Cuda.cu_stream_destroy_of stream.stream stream.origin)))
+          let status = Cuda.cu_stream_destroy_of stream.stream stream.origin in
+          (* Also after a refusal: nobody can end the capture of a stream marked as destroyed. *)
+          discount_captures stream;
+          clean_up "cu_stream_destroy" status);
+      run_held_releases ())
 
   let create ?(non_blocking = false) ?(lower_priority = 0) () =
     let open Ctypes in
@@ -3048,12 +3101,16 @@ module Stream = struct
               keep_ctx_alive = find_context lookup;
               origin;
               capture_baseline = None;
+              captures = Atomic.make 0;
               destroyed = Atomic.make false;
               gate = open_gate ();
             }
           in
           let destroy_dropped stream =
-            finalize destroy stream;
+            (* Nobody else can end the capture of an unreachable stream, so waiting for it would
+               never finish. The driver lets the destruction end it, and spares other captures. *)
+            if Atomic.get stream.captures > 0 then quietly destroy stream
+            else finalize ~keep:args_lifetimes destroy stream;
             keep_alive args_lifetimes
           in
           ignore (register live_streams (context_address origin) owner : stream Weak.t);
@@ -3263,11 +3320,7 @@ module Event = struct
     create_event ?blocking_sync ?enable_timing ?interprocess (fun event origin keep_ctx_alive ->
         (* The closure is a GC root until [event] is finalized, so the owning context cannot be
            destroyed while the event is alive. *)
-        Gc.finalise
-          (fun event ->
-            finalize (destroy_event origin) event;
-            ignore (Sys.opaque_identity keep_ctx_alive))
-          event;
+        Gc.finalise (finalize ~keep:keep_ctx_alive (destroy_event origin)) event;
         event)
 
   let elapsed_time ~start ~end_ =
@@ -3406,13 +3459,23 @@ module Graph = struct
 
   let begin_capture ?(mode = GLOBAL) stream =
     let baseline = Atomic.get next_serial in
-    let status =
-      with_live_stream ~func:"Graph.begin_capture" stream (fun handle ->
-          Cuda.cu_stream_begin_capture handle (cu_of_capture_mode mode))
-    in
-    (* Before the hook, whose launches on [stream] are captured too. *)
-    if is_success status then stream.capture_baseline <- Some baseline;
-    check "cu_stream_begin_capture" status
+    let mode = cu_of_capture_mode mode in
+    let began = ref false in
+    count_capture stream;
+    Fun.protect
+      ~finally:(fun () ->
+        if not !began then (
+          discount_capture stream;
+          run_held_releases ()))
+      (fun () ->
+        let status =
+          with_live_stream ~func:"Graph.begin_capture" stream (fun handle ->
+              Cuda.cu_stream_begin_capture handle mode)
+        in
+        began := is_success status;
+        (* Before the hook, whose launches on [stream] are captured too. *)
+        if !began then stream.capture_baseline <- Some baseline;
+        check "cu_stream_begin_capture" status)
 
   let destroy (Graph ({ graph; origin; destroyed; closed; _ } as value)) =
     let was_destroyed = not (Atomic.compare_and_set destroyed false true) in
@@ -3439,6 +3502,13 @@ module Graph = struct
       with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
           Cuda.cu_stream_end_capture_in handle graph lookup.made_in)
     in
+    (match status with
+    | CUDA_SUCCESS | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | CUDA_ERROR_STREAM_CAPTURE_UNJOINED
+    | CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
+        discount_capture stream
+    | _ -> (* The stream has no capture, or joined another stream's. *) ());
+    (* Once the graph has an owner. *)
+    Fun.protect ~finally:run_held_releases @@ fun () ->
     own_created "cu_stream_end_capture" status
       ~release:(fun () -> clean_up "cu_graph_destroy" (Cuda.cu_graph_destroy_of !@graph origin))
       (fun () ->
@@ -3455,11 +3525,7 @@ module Graph = struct
         in
         (* The closure is a GC root until [result] is finalized, so the owning context cannot be
            destroyed while the graph is alive. *)
-        Gc.finalise
-          (fun graph ->
-            finalize destroy graph;
-            ignore (Sys.opaque_identity keep_ctx_alive))
-          result;
+        Gc.finalise (finalize ~keep:keep_ctx_alive destroy) result;
         result)
 
   let exec_destroy (Exec ({ exec; origin; destroyed; closed; _ } as value)) =
@@ -3499,11 +3565,7 @@ module Graph = struct
               captured_lifetimes;
             }
         in
-        Gc.finalise
-          (fun exec ->
-            finalize exec_destroy exec;
-            ignore (Sys.opaque_identity keep_ctx_alive))
-          result;
+        Gc.finalise (finalize ~keep:keep_ctx_alive exec_destroy) result;
         result)
 
   let launch (Exec { exec; destroyed; closed; _ } as exec_value) stream =
