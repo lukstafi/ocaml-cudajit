@@ -6,6 +6,10 @@
   what they may do while one of them is in `Stream.destroy`: free the stream's
   memory, or destroy the stream too (#44).
 
+- `Stream.get_context` raises `Use_after_free` if a finalizer's `cuda_call_hook`
+  destroys the stream before the driver call. The driver could get the destroyed
+  handle, which can crash the process (#83).
+
 - `Stream.launch_kernel`, `Stream.attach_mem`, `Graph.instantiate` and
   `Graph.launch` raise `Use_after_free` if a finalizer's `cuda_call_hook`
   destroys the stream or the graph before the driver call. The driver could get
