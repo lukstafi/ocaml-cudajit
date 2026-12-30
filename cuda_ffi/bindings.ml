@@ -94,11 +94,13 @@ module Functions (F : Ctypes.FOREIGN) = struct
         @-> ptr (ptr void)
         @-> returning E.cu_result)
 
-  (* The [*_in] and [*_of] functions write and take origins: see cudajit_origin.h. *)
+  (* The [*_in] and [*_of] functions write and take origins, and [ptr int] is a [closed] flag: see
+     cudajit_origin.h. *)
   let cu_launch_kernel_in =
     F.foreign "cudajit_cuLaunchKernel_in"
       F.(
         cu_function @-> uint @-> uint @-> uint @-> uint @-> uint @-> uint @-> uint @-> cu_stream
+        @-> ptr int
         @-> ptr (ptr void)
         @-> ptr (ptr void)
         @-> ptr uint64_t @-> returning E.cu_result)
@@ -210,6 +212,10 @@ module Functions (F : Ctypes.FOREIGN) = struct
     F.foreign "cuStreamAttachMemAsync"
       F.(cu_stream @-> cu_deviceptr @-> size_t @-> uint @-> returning E.cu_result)
 
+  let cu_stream_attach_mem_async_open =
+    F.foreign "cudajit_cuStreamAttachMemAsync_open"
+      F.(cu_stream @-> ptr int @-> cu_deviceptr @-> size_t @-> uint @-> returning E.cu_result)
+
   let cu_stream_create_with_priority =
     F.foreign "cuStreamCreateWithPriority"
       F.(ptr cu_stream @-> uint @-> int @-> returning E.cu_result)
@@ -274,7 +280,9 @@ module Functions (F : Ctypes.FOREIGN) = struct
 
   let cu_graph_launch_in =
     F.foreign "cudajit_cuGraphLaunch_in"
-      F.(cu_graph_exec @-> cu_stream @-> ptr uint64_t @-> returning E.cu_result)
+      F.(
+        cu_graph_exec @-> ptr int @-> cu_stream @-> ptr int @-> ptr uint64_t
+        @-> returning E.cu_result)
 
   let cu_device_get_default_mem_pool =
     F.foreign "cuDeviceGetDefaultMemPool"
@@ -335,7 +343,9 @@ module Functions (F : Ctypes.FOREIGN) = struct
 
   let cu_graph_instantiate_with_flags_in =
     F.foreign "cudajit_cuGraphInstantiateWithFlags_in"
-      F.(ptr cu_graph_exec @-> cu_graph @-> ullong @-> ptr uint64_t @-> returning E.cu_result)
+      F.(
+        ptr cu_graph_exec @-> cu_graph @-> ullong @-> ptr int @-> ptr uint64_t
+        @-> returning E.cu_result)
 
   let cu_event_record_with_flags_of =
     F.foreign "cudajit_cuEventRecordWithFlags_of"

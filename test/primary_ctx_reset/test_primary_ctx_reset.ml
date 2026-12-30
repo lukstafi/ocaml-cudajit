@@ -817,6 +817,163 @@ let destroy_in_alloc () =
   expect_no_leak ();
   ignore (Sys.opaque_identity ctx)
 
+(* A finalizer's hook destroys a value at each allocation of [call], which uses it. [make] returns
+   the value and what to call. The call either reaches the driver, which accepts it, or is refused
+   by the library without the hook hearing of [message]. *)
+let destroy_in_call ~message ~func ~arg ~destroy make () =
+  let ctx = use_primary () in
+  let run n =
+    let value, call = make () in
+    let reports = ref [] in
+    let hook ~message:reported ~status =
+      if reported = message then reports := is_success status :: !reports
+    in
+    let outcome =
+      with_hook hook (fun () ->
+          match at_allocation n (fun () -> destroy value) call with
+          | reached, () -> `Made reached
+          | exception Use_after_free refused when refused.func = func && refused.arg = arg ->
+              `Refused)
+    in
+    expect "the hook did not hear of the call as it should"
+      (!reports = if outcome = `Refused then [] else [ true ]);
+    destroy value;
+    (* The device can meet a freed address after the driver accepted the call. *)
+    Context.synchronize ();
+    (* The entry of a lookup that did not finish would add allocations to the next. *)
+    collect ();
+    outcome
+  in
+  (* Uninterrupted. *)
+  expect "the call fails by itself" (run 0 = `Made true);
+  let refused = ref 0 and made = ref 0 in
+  at_each_allocation (fun n ->
+      match run n with
+      | `Refused ->
+          incr refused;
+          true
+      | `Made reached ->
+          if reached then incr made;
+          reached);
+  expect "never both before and after the driver call" (!refused > 0 && !made > 0);
+  ignore (Sys.opaque_identity ctx)
+
+let destroy_stream_in_launch =
+  destroy_in_call ~message:"cu_launch_kernel" ~func:"Stream.launch_kernel" ~arg:"stream"
+    ~destroy:Stream.destroy (fun () ->
+      let stream = Stream.create () in
+      let kernel = Module.get_function (compile ()) ~name:"set_one" in
+      let ptr = Deviceptr.mem_alloc ~size_in_bytes in
+      ( stream,
+        fun () ->
+          Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
+            [ Stream.Tensor ptr ] ))
+
+(* The driver attaches managed memory only, which this library does not allocate. *)
+let destroy_stream_in_attach_mem () =
+  let ptx =
+    Nvrtc.compile_to_ptx ~cu_src:"__managed__ int shared[4];" ~name:"managed" ~options:[]
+      ~with_debug:false
+  in
+  destroy_in_call ~message:"cu_stream_attach_mem_async" ~func:"Stream.attach_mem" ~arg:"stream"
+    ~destroy:Stream.destroy
+    (fun () ->
+      let stream = Stream.create () in
+      let ptr, _size = Module.get_global (Module.load_data_ex ptx []) ~name:"shared" in
+      (stream, fun () -> Stream.attach_mem stream ptr 0 Stream.GLOBAL))
+    ()
+
+(* For the calls that check the memory and the stream together. *)
+let destroy_stream_in_memset =
+  destroy_in_call ~message:"cu_memset_d8_async" ~func:"Stream.memset_d8" ~arg:"stream"
+    ~destroy:Stream.destroy (fun () ->
+      let stream = Stream.create () in
+      let ptr = Deviceptr.mem_alloc ~size_in_bytes in
+      (stream, fun () -> Stream.memset_d8 ptr (Unsigned.UChar.of_int 1) ~length:4 stream))
+
+let destroy_graph_in_instantiate =
+  destroy_in_call ~message:"cu_graph_instantiate_with_flags" ~func:"Graph.instantiate" ~arg:"graph"
+    ~destroy:Graph.destroy (fun () ->
+      let graph = capture () in
+      (graph, fun () -> ignore (Graph.instantiate graph)))
+
+let graph_launch () =
+  let exec = Graph.instantiate (capture ()) and stream = Stream.create () in
+  (exec, stream, fun () -> Graph.launch exec stream)
+
+(* An executable graph may be destroyed only once its launches are finished. *)
+let destroy_exec_in_graph_launch =
+  destroy_in_call ~message:"cu_graph_launch" ~func:"Graph.launch" ~arg:"exec"
+    ~destroy:(fun (exec, stream) ->
+      Stream.synchronize stream;
+      Graph.exec_destroy exec)
+    (fun () ->
+      let exec, stream, call = graph_launch () in
+      ((exec, stream), call))
+
+let destroy_stream_in_graph_launch =
+  destroy_in_call ~message:"cu_graph_launch" ~func:"Graph.launch" ~arg:"stream"
+    ~destroy:Stream.destroy (fun () ->
+      let _exec, stream, call = graph_launch () in
+      (stream, call))
+
+(* The calls that take the address of memory, and the argument that is freed in each. *)
+let free_memory_in_calls =
+  let host = Bigarray.(Array1.create char c_layout) size_in_bytes in
+  let host = Bigarray.genarray_of_array1 host in
+  let current () = Context.get_current () in
+  let u8 = Unsigned.UChar.of_int 1 and u16 = Unsigned.UShort.of_int 1 in
+  let u32 = Unsigned.UInt32.of_int 1 in
+  let case ?(arg = "ptr") func message call =
+    ( Printf.sprintf "Deviceptr.mem_free of %s in %s" arg func,
+      destroy_in_call ~message ~func ~arg ~destroy:Deviceptr.mem_free (fun () ->
+          (* The driver puts small allocations into one block, where a freed address stays mapped
+             and a kernel can still write to it. *)
+          let ptr = Deviceptr.mem_alloc ~size_in_bytes:(16 * size_in_bytes) in
+          let other = Deviceptr.mem_alloc ~size_in_bytes in
+          (ptr, call ptr other (Stream.create ()))) )
+  in
+  [
+    case ~arg:"dst" "Deviceptr.memcpy_H_to_D" "cu_memcpy_H_to_D" (fun ptr _ _ () ->
+        Deviceptr.memcpy_H_to_D ~dst:ptr ~src:host ());
+    case ~arg:"src" "Deviceptr.memcpy_D_to_H" "cu_memcpy_D_to_H" (fun ptr _ _ () ->
+        Deviceptr.memcpy_D_to_H ~dst:host ~src:ptr ());
+    case ~arg:"dst" "Deviceptr.memcpy_D_to_D" "cu_memcpy_D_to_D" (fun ptr other _ () ->
+        Deviceptr.memcpy_D_to_D ~size_in_bytes ~dst:ptr ~src:other ());
+    case ~arg:"src" "Deviceptr.memcpy_D_to_D" "cu_memcpy_D_to_D" (fun ptr other _ () ->
+        Deviceptr.memcpy_D_to_D ~size_in_bytes ~dst:other ~src:ptr ());
+    case ~arg:"dst" "Deviceptr.memcpy_peer" "cu_memcpy_peer" (fun ptr other _ ->
+        let dst_ctx = current () and src_ctx = current () in
+        fun () -> Deviceptr.memcpy_peer ~size_in_bytes ~dst:ptr ~dst_ctx ~src:other ~src_ctx ());
+    case "Deviceptr.memset_d8" "cu_memset_d8" (fun ptr _ _ () ->
+        Deviceptr.memset_d8 ptr u8 ~length:4);
+    case "Deviceptr.memset_d16" "cu_memset_d16" (fun ptr _ _ () ->
+        Deviceptr.memset_d16 ptr u16 ~length:4);
+    case "Deviceptr.memset_d32" "cu_memset_d32" (fun ptr _ _ () ->
+        Deviceptr.memset_d32 ptr u32 ~length:4);
+    case ~arg:"dst" "Stream.memcpy_H_to_D" "cu_memcpy_H_to_D_async" (fun ptr _ stream () ->
+        Stream.memcpy_H_to_D ~dst:ptr ~src:host stream);
+    case ~arg:"src" "Stream.memcpy_D_to_H" "cu_memcpy_D_to_H_async" (fun ptr _ stream () ->
+        Stream.memcpy_D_to_H ~dst:host ~src:ptr stream);
+    case ~arg:"dst" "Stream.memcpy_D_to_D" "cu_memcpy_D_to_D_async" (fun ptr other stream () ->
+        Stream.memcpy_D_to_D ~size_in_bytes ~dst:ptr ~src:other stream);
+    case ~arg:"dst" "Stream.memcpy_peer" "cu_memcpy_peer_async" (fun ptr other stream ->
+        let dst_ctx = current () and src_ctx = current () in
+        fun () -> Stream.memcpy_peer ~size_in_bytes ~dst:ptr ~dst_ctx ~src:other ~src_ctx stream);
+    case "Stream.memset_d8" "cu_memset_d8_async" (fun ptr _ stream () ->
+        Stream.memset_d8 ptr u8 ~length:4 stream);
+    case "Stream.memset_d16" "cu_memset_d16_async" (fun ptr _ stream () ->
+        Stream.memset_d16 ptr u16 ~length:4 stream);
+    case "Stream.memset_d32" "cu_memset_d32_async" (fun ptr _ stream () ->
+        Stream.memset_d32 ptr u32 ~length:4 stream);
+    case ~arg:"kernel (from 0) parameter 0" "Stream.launch_kernel" "cu_launch_kernel"
+      (fun ptr _ stream ->
+        let kernel = Module.get_function (compile ()) ~name:"set_one" in
+        fun () ->
+          Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
+            [ Stream.Tensor ptr ]);
+  ]
+
 (* A finalizer frees a stream's memory at each allocation of the stream's destruction, which finds
    the context reset. *)
 let free_in_destroy () =
@@ -1089,6 +1246,12 @@ let cases =
       lets_go_interrupted "cu_graph_exec_destroy" Graph.exec_destroy watched_exec );
     ("Stream.destroy in Stream.mem_free", destroy_in_free);
     ("Stream.destroy in Stream.mem_alloc", destroy_in_alloc);
+    ("Stream.destroy in Stream.launch_kernel", destroy_stream_in_launch);
+    ("Stream.destroy in Stream.attach_mem", destroy_stream_in_attach_mem);
+    ("Stream.destroy in Stream.memset_d8", destroy_stream_in_memset);
+    ("Graph.destroy in Graph.instantiate", destroy_graph_in_instantiate);
+    ("Graph.exec_destroy in Graph.launch", destroy_exec_in_graph_launch);
+    ("Stream.destroy in Graph.launch", destroy_stream_in_graph_launch);
     ("Stream.mem_free in Stream.destroy after a reset", free_in_destroy);
     ("Delimited_event.record in Stream.synchronize", record_in_synchronize);
     ("finalizers during the reset", finalizers_during_reset);
@@ -1106,7 +1269,7 @@ let cases =
     ("values of a created context", created_context);
     ("a case that raises before it returns a status", case_without_status);
   ]
-  @ interrupted
+  @ free_memory_in_calls @ interrupted
 
 let () =
   match Sys.argv with

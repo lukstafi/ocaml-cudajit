@@ -11,7 +11,9 @@
 
    The *_in functions write the origin of what they make, or of the check they
    do. The *_of functions clean up something of the given origin. They return
-   CUDAJIT_ENDED, without a driver call, once a reset has destroyed it. */
+   CUDAJIT_ENDED, without a driver call, once a reset has destroyed it. A
+   function that takes [closed] flags returns CUDAJIT_CLOSED, without a driver
+   call, once the program has destroyed the value of one. */
 
 #ifndef CUDAJIT_ORIGIN_H
 #define CUDAJIT_ORIGIN_H
@@ -137,6 +139,31 @@ static inline void cudajit_reset_primary_ctx(CUdevice dev, CUresult *statuses) {
   statuses[2] = cuDevicePrimaryCtxRelease(dev);
 }
 
+/* A stream or a graph is [closed] once its destruction has begun, before the
+   driver call that destroys it. This lock is apart from the other since closing
+   must not wait for a clean-up that waits for the device. */
+static cudajit_lock cudajit_gates_lock = CUDAJIT_LOCK_INIT;
+
+static inline void cudajit_close_gate(int *closed) {
+  cudajit_exclude(&cudajit_gates_lock);
+  *closed = 1;
+  cudajit_unexclude(&cudajit_gates_lock);
+}
+
+/* For a driver call that uses the handle, right before it. OCaml cannot make
+   this test: the generated binding can run a finalizer after any check there,
+   and the user's hook can destroy the value then.
+
+   The lock is not held over the driver call: a launch can wait for the device.
+   So another thread can still destroy the value in between. */
+static inline int cudajit_is_closed(const int *closed) {
+  int result;
+  cudajit_share(&cudajit_gates_lock);
+  result = *closed;
+  cudajit_unshare(&cudajit_gates_lock);
+  return result;
+}
+
 /* What is made. */
 
 static inline CUresult cudajit_cuMemAlloc_in(CUdeviceptr *ptr, size_t size, uint64_t *origin) {
@@ -185,8 +212,10 @@ static inline CUresult cudajit_cuStreamEndCapture_in(CUstream stream, CUgraph *g
 
 static inline CUresult cudajit_cuGraphInstantiateWithFlags_in(CUgraphExec *exec, CUgraph graph,
                                                               unsigned long long flags,
+                                                              const int *closed,
                                                               uint64_t *origin) {
   (void)cudajit_read_origin(origin);
+  if (cudajit_is_closed(closed)) return CUDAJIT_CLOSED;
   return cuGraphInstantiateWithFlags(exec, graph, flags);
 }
 
@@ -207,19 +236,31 @@ static inline CUresult cudajit_cuStreamQuery_in(CUstream stream, uint64_t *origi
   return status == CUDA_SUCCESS ? cuStreamQuery(stream) : status;
 }
 
-static inline CUresult cudajit_cuGraphLaunch_in(CUgraphExec exec, CUstream stream,
+static inline CUresult cudajit_cuGraphLaunch_in(CUgraphExec exec, const int *exec_closed,
+                                                CUstream stream, const int *stream_closed,
                                                 uint64_t *origin) {
   const CUresult status = cudajit_read_origin(origin);
+  if (cudajit_is_closed(exec_closed)) return CUDAJIT_CLOSED;
+  if (cudajit_is_closed(stream_closed)) return CUDAJIT_CLOSED;
   return status == CUDA_SUCCESS ? cuGraphLaunch(exec, stream) : status;
 }
 
 static inline CUresult cudajit_cuLaunchKernel_in(CUfunction f, unsigned int gx, unsigned int gy,
                                                  unsigned int gz, unsigned int bx, unsigned int by,
                                                  unsigned int bz, unsigned int shared,
-                                                 CUstream stream, void **params, void **extra,
+                                                 CUstream stream, const int *closed,
+                                                 void **params, void **extra,
                                                  uint64_t *origin) {
   const CUresult status = cudajit_read_origin(origin);
+  if (cudajit_is_closed(closed)) return CUDAJIT_CLOSED;
   return status == CUDA_SUCCESS ? cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared, stream, params, extra) : status;
+}
+
+static inline CUresult cudajit_cuStreamAttachMemAsync_open(CUstream stream, const int *closed,
+                                                           CUdeviceptr ptr, size_t length,
+                                                           unsigned int flags) {
+  if (cudajit_is_closed(closed)) return CUDAJIT_CLOSED;
+  return cuStreamAttachMemAsync(stream, ptr, length, flags);
 }
 
 /* Clean-ups. */
@@ -292,19 +333,9 @@ static inline CUresult cudajit_cuEventRecordWithFlags_of(CUevent event, CUstream
   return status;
 }
 
-/* Whether a stream still takes cuMemFreeAsync is the int [closed]. The test is
-   one step with the call, so no free can reach a stream that is being
-   destroyed. This lock is apart from the other since closing must not wait for
-   a clean-up that waits for the device. */
-static cudajit_lock cudajit_gates_lock = CUDAJIT_LOCK_INIT;
-
-static inline void cudajit_close_gate(int *closed) {
-  cudajit_exclude(&cudajit_gates_lock);
-  *closed = 1;
-  cudajit_unexclude(&cudajit_gates_lock);
-}
-
-/* CUDAJIT_ENDED here also stands for a reset that destroyed the stream only. */
+/* The lock is held over the call, so no free can reach a stream that is being
+   destroyed. CUDAJIT_ENDED here also stands for a reset that destroyed the
+   stream only. */
 static inline CUresult cudajit_cuMemFreeAsync_of(CUdeviceptr ptr, const uint64_t *origin,
                                                  CUstream stream, const uint64_t *stream_origin,
                                                  const int *closed) {
