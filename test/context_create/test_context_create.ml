@@ -31,7 +31,9 @@ let event_on_no_stream () =
   fun () ->
     Context.synchronize ();
     (* The synchronized context is another one, so this can take until the event is finished. *)
+    let deadline = Sys.time () +. 20. in
     while not (Delimited_event.is_released event) do
+      expect "the event is never released" (Sys.time () < deadline);
       Stream.synchronize Stream.no_stream
     done
 

@@ -145,7 +145,8 @@
   in `Context.create`, `Context.get_primary`, `Module.load_data_ex`,
   `Deviceptr.mem_alloc`, `Stream.mem_alloc`, `Event.create`,
   `Delimited_event.record`, `Graph.end_capture` and `Graph.instantiate`.
-  `Delimited_event.record` also destroys its event when recording fails.
+  `Delimited_event.record` also destroys its event when recording fails. Only a
+  context from `Context.create` is left to its finalizer: see #79 above.
   A hook that changes the current context or synchronizes the captured stream no
   longer makes these constructors retain the wrong context or drop the captured
   resources.

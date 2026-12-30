@@ -402,6 +402,12 @@ module Context : sig
       any of them is still alive. This includes what {!cuda_call_hook} makes there when it hears of
       the creation.
 
+      It does not include what an unrelated finalizer, or its hook, makes there before that: a
+      finalizer can run right after the driver has made the context current, when the library does
+      not know the context yet. So do not make anything in the current context, or record an event
+      on {!Stream.no_stream}, from a finalizer or its hook that can run during this call. This is
+      not checked, and can crash the process once the context is destroyed.
+
       If the hook raises then, the context is popped from the stack, provided that the hook left it
       current. It is destroyed by its finalizer, once nothing that the hook made in it is alive. *)
 
@@ -1081,8 +1087,10 @@ module Stream : sig
       an event does not stay for good in a context that is no longer used.
 
       Do not synchronize [no_stream], or use its delimited events, in several threads or domains at
-      once, not even in different contexts: one could use an event that another is destroying. This
-      is not checked, and can crash the process. *)
+      once, not even in different contexts: one could use an event that another is destroying. Do
+      not record an event on it from a finalizer, or its hook, that can run during {!Context.create}
+      either: the event may not retain the new context, as described there. This is not checked, and
+      can crash the process. *)
 
   val launch_kernel :
     Module.func ->
