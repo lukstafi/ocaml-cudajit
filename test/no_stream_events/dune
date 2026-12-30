@@ -1,6 +1,6 @@
 (test
  (name test_no_stream_events)
- (libraries cudajit.cuda cudajit.nvrtc sexplib0)
+ (libraries cudajit.cuda cudajit.nvrtc sexplib0 test_support)
  (modes native)
  (enabled_if
   (<> %{env:CUDAJIT_NO_GPU=false} true)))
