@@ -1,0 +1,3 @@
+launches from two domains: PASS
+frees while the stream is synchronized: PASS
+frees racing the destruction: PASS

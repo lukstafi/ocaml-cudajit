@@ -47,7 +47,10 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem}, {!Graph.instantiate}
     or {!Graph.launch} is using, that call either takes effect or raises {!Use_after_free}: the
     driver never gets the destroyed handle. This is about hooks that run in the thread of the call.
-    It does not cover another thread that destroys the value at the same time.
+    It does not cover another thread that destroys the value at the same time: see
+    {!Stream.destroy}. Nor does it cover the other calls on a stream, except for {!Stream.mem_free}.
+    They check the stream a moment earlier, and the driver can get a stream that a finalizer's hook
+    destroys in between. So such a hook must not destroy a stream that one of them may be using.
 
     The same holds for a {!Deviceptr.t} that the hook frees while it is an argument of a copy, of a
     memset, of {!Stream.attach_mem}, or of {!Stream.launch_kernel} as a [Tensor] or [Tensor_at],
@@ -922,7 +925,22 @@ module Stream : sig
   type t
   (** Stores a stream pointer and manages lifetimes of kernel launch arguments. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1gab946c7f02e09efd788a204718015d88a}
-       CUstream}. *)
+       CUstream}.
+
+      Several threads, also of different domains, can use a stream at the same time: what this
+      library keeps for it allows that, and so does the driver in this library's tests, though CUDA
+      does not document it. The order of work that two threads submit at once is not defined. Each
+      thread has a current context of its own, to be set by {!Context.set_current}. The rest is the
+      caller's duty. It is not checked, and neglecting it can crash the process or free memory in
+      use:
+      - Free memory only as {!mem_free} says.
+      - Synchronizing the stream destroys its delimited events, and synchronizing one of these
+        destroys that one. Meanwhile no other thread may use these events, nor synchronize the
+        stream too if it has unreleased ones.
+      - From {!Graph.begin_capture} to {!Graph.end_capture}, only the capturing thread may use the
+        stream.
+      - While a thread destroys the stream, other threads may only do what {!destroy} lists.
+      - {!no_stream} has rules of its own. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
@@ -954,20 +972,28 @@ module Stream : sig
   val mem_free : t -> Deviceptr.t -> unit
   (** See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga41acf4131f672a2a75cd93d3241f10cf}
-       cuMemFreeAsync}. If the stream's destruction has started (see {!destroy}), the pointer is
-      instead freed with
+       cuMemFreeAsync}. Once {!destroy} has closed the stream to this, soon after it starts, the
+      pointer is instead freed with
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
        cuMemFree} once the stream has been drained: immediately if it already has been, otherwise by
       {!destroy} after its synchronization. If the driver refuses that synchronization, {!destroy}
       raises its error, leaving the pointer unfreed and {!Deviceptr.is_freed} false. Freeing it is
-      then up to the caller, who must know that the device is done with it: [mem_free] calls
-      [cuMemFree] at once.
+      then up to the caller.
 
       All three paths follow the retry and concurrency rules of {!Deviceptr.mem_free}. A successful
       enqueue leaves {!Deviceptr.is_freed} true. A deferred free keeps the flag set until the driver
       decides. On refusal, {!destroy} clears it before invoking {!cuda_call_hook}, so the caller or
       the allocation's finalizer can retry with [cuMemFree]. If that finalizer itself deferred the
-      free, no retry remains and the allocation survives until context destruction. *)
+      free, no retry remains and the allocation survives until context destruction.
+
+      The caller must know that nothing else uses the memory, since the library does not check it.
+      Every call that uses it, in any thread, must have returned. Work that uses it on another
+      stream, launches of a graph included, must have finished, or this stream must have been made
+      to wait for it by {!Event.wait}: {!destroy} synchronizes only this stream. No launch of a
+      graph that captured the memory may follow. The work of this stream itself needs no wait: the
+      free comes after it, also while {!destroy} runs, unless the driver refuses to synchronize the
+      stream. Then [mem_free] frees at once, and the device must be done with all of the memory's
+      uses. *)
 
   val memcpy_H_to_D_unsafe :
     dst:Deviceptr.t -> src:unit Ctypes.ptr -> size_in_bytes:int -> t -> unit
@@ -1157,13 +1183,26 @@ module Stream : sig
       arguments are kept for the rest of the process instead of released, or until
       {!Device.primary_ctx_reset} resets their context.
 
-      Only the first call does anything, even if it raises. It is safe to race with the stream's
-      finalizer, which suppresses all exceptions. Call {!destroy} directly to observe errors. For
-      deterministic teardown in an [at_exit] handler, catch driver errors from {!destroy} if the
-      driver may already be deinitialized.
+      Only the first call does anything, even if it raises. The stream's finalizer suppresses all
+      exceptions. Call {!destroy} directly to observe errors. For deterministic teardown in an
+      [at_exit] handler, catch driver errors from {!destroy} if the driver may already be
+      deinitialized.
 
-      Passing a destroyed stream to any other function in this library raises {!Use_after_free},
-      except {!mem_free}. Destroying {!no_stream} is a no-op. *)
+      While a thread destroys the stream, other threads, also of different domains, may only:
+      - free memory of the stream, by {!mem_free} under the conditions stated there, or because a
+        finalizer does;
+      - call {!destroy} on it too. That returns at once, so maybe before the stream's work is
+        finished and the stream is destroyed.
+
+      Any other call on the stream or on one of its delimited events must have returned before. It
+      raises {!Use_after_free} only if it sees in time that the destruction has started. If not, the
+      driver can get the destroyed handle, which can crash the process or reach a newer stream. This
+      also holds for {!launch_kernel} and the others that check right before the driver call.
+
+      A call that begins after the stream was destroyed never passes it to the driver. {!mem_free}
+      frees without it, and any other call that needs it raises {!Use_after_free}. The call can
+      raise for an invalid argument first, or return if it has nothing to ask the driver, as
+      {!Delimited_event.wait} on a released event does. Destroying {!no_stream} is a no-op. *)
 
   val get_context : t -> Context.t
   (** See

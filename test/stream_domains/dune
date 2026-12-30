@@ -1,0 +1,9 @@
+(test
+ (name test_stream_domains)
+ (libraries cudajit.cuda cudajit.nvrtc unix)
+ (modes native)
+ ; OCaml 4.14 has no [Domain], and [enabled_if] would still build the test.
+ (build_if
+  (>= %{ocaml_version} 5.0))
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))
