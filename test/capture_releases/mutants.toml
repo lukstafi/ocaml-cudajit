@@ -61,6 +61,15 @@ then (
         List.iter (fun release -> release ()) releases))''' },
 ]
 
+# OCaml runs finalizers of the new domain in the middle of the release, which no finalizer started
+# there.
+[[mutant]]
+name = "Releases run outside of the finalizer"
+red = "release overlapped by a collection"
+file = "src/cuda.ml"
+old = 'exempt value then quietly cleanup value'
+new = 'exempt value then Domain.join (Domain.spawn (fun () -> quietly cleanup value))'
+
 [[mutant]]
 name = "A stream that waits is no longer exempt"
 red = "a stream saved by a finalizer begins a capture"

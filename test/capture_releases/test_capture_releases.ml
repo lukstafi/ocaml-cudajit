@@ -1,4 +1,4 @@
-(* What the collector finalizes while a graph is captured is released by the next collection after
+(* What the collector finalizes while a graph is captured is released by a later collection, once
    the last open capture has ended, whichever way it ends, and that capture is none the worse for
    it. *)
 open Cuda
@@ -466,39 +466,31 @@ let () =
         collect_during_capture ();
         end_capture other));
   (* OCaml does not run a finalizer inside another one, so a capture that one begins cannot come
-     between the calls of a release. [arm] makes a collection come there. *)
+     between the calls of a release. The hook makes a collection there, which finds [garbage]. *)
   let stream = new_stream () in
-  report "release overlapped by a collection" (fun () ->
-      let minor_collections () = (Gc.quick_stat ()).minor_collections in
-      let overlapped = ref false in
-      for offset = 0 to 40 do
-        let began = ref false and before = ref max_int in
-        let arm _ =
-          before := minor_collections () + 1;
-          arm_at offset (fun () -> if not !began then began := begins stream)
-        in
-        let[@inline never] arm_on_collection () =
-          let value = ref 0 in
-          Gc.finalise arm value;
-          values := Value value :: !values
-        in
-        let make () =
-          (* Values can be finalized in the order of their making or in the reverse one. *)
-          arm_on_collection ();
-          module_.make ();
-          arm_on_collection ()
-        in
-        let hook ~message ~status =
-          if message = "cu_module_unload" && minor_collections () > !before then overlapped := true;
-          record_call ~message ~status
-        in
-        run_case ~own:[]
-          [ { module_ with make } ]
-          (fun () ->
-            with_hook hook drop_and_collect;
-            if !began then end_capture stream)
-      done;
-      require "no collection came during a release" !overlapped);
+  case "release overlapped by a collection" [ idle_stream ] (fun () ->
+      let garbage = Weak.create 1 and in_release = ref false and began = ref false in
+      let begin_later () =
+        require "a capture began in the middle of a release" (not !in_release);
+        began := begins stream
+      in
+      let[@inline never] drop_garbage () =
+        let value = ref 0 in
+        Weak.set garbage 0 (Some value);
+        Gc.finalise_last begin_later value
+      in
+      let hook ~message ~status =
+        record_call ~message ~status;
+        if message = "cu_stream_synchronize" then (
+          in_release := true;
+          drop_garbage ();
+          collect ();
+          require "the collection did not find the garbage" (not (Weak.check garbage 0)))
+        else if message = "cu_stream_destroy" then in_release := false
+      in
+      with_hook hook drop_and_collect;
+      require "no capture began after the release" !began;
+      end_capture stream);
   let destroyed_capturing = [ "cu_stream_synchronize refused"; "cu_stream_destroy" ] in
   (* Another finalizer can make a value reachable again. During a capture it is as good as new. The
      value is dropped with the others. *)

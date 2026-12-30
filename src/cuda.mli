@@ -5,8 +5,8 @@
     delivered during finalization can be lost. Where an explicit cleanup function is available, call
     it directly to learn of failures.
 
-    While a graph capture is open, on any thread and in any mode, finalizers release nothing but
-    contexts: see {!Graph.begin_capture}.
+    While a graph capture is open, on any thread and in any mode, finalizers release only contexts
+    and capturing streams: see {!Graph.begin_capture}.
 
     Do not let an exception from outside interrupt a call of this library. A finalizer of the
     program can raise one at any allocation, and so can a signal handler: that of [Sys.catch_break]
@@ -1473,11 +1473,18 @@ module Graph : sig
        cuStreamBeginCapture}.
 
       The driver refuses many releases during a capture, and most refusals invalidate it. So while a
-      capture is open, on any thread and in any mode, finalizers release nothing but contexts, which
-      the driver allows. Other garbage waits for the first garbage collection after the last open
-      capture has ended. A capture is ended by {!end_capture}, also when that raises, by
-      {!Stream.destroy} of the capturing stream, or by {!Device.primary_ctx_reset}. Collecting a
-      capturing stream destroys it at once, which ends its capture.
+      capture is open, on any thread and in any mode, finalizers release only:
+      - Contexts, which the driver allows.
+      - Capturing streams, since nobody else can end the capture of an unreachable one. The
+        destruction ends it, and other captures stay valid.
+
+      Any other garbage is left to a later garbage collection, and released when its finalizer runs
+      while no capture is open. Which collection that is, is not specified: the end of a capture
+      releases nothing itself, and the next collection can be a minor one, which need not find the
+      garbage.
+
+      A capture is ended by {!end_capture}, also when that raises, by {!Stream.destroy} of the
+      capturing stream, or by {!Device.primary_ctx_reset}.
 
       This covers none of the following:
       - Captures started by other code, not through this function.
