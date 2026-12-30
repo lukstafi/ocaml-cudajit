@@ -933,8 +933,7 @@ module Stream : sig
       thread has a current context of its own, to be set by {!Context.set_current}. The rest is the
       caller's duty. It is not checked, and neglecting it can crash the process or free memory in
       use:
-      - Free memory only when every call that uses it has returned, in any thread. A free that runs
-        beside such a call can reach the driver first.
+      - Free memory only as {!mem_free} says.
       - Synchronizing the stream destroys its delimited events, and synchronizing one of these
         destroys that one. Meanwhile no other thread may use these events, nor synchronize the
         stream too if it has unreleased ones.
@@ -973,21 +972,28 @@ module Stream : sig
   val mem_free : t -> Deviceptr.t -> unit
   (** See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga41acf4131f672a2a75cd93d3241f10cf}
-       cuMemFreeAsync}. Every call that uses the pointer, in any thread, must have returned before.
-      Once {!destroy} has closed the stream to this, soon after it starts, the pointer is instead
-      freed with
+       cuMemFreeAsync}. Once {!destroy} has closed the stream to this, soon after it starts, the
+      pointer is instead freed with
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
        cuMemFree} once the stream has been drained: immediately if it already has been, otherwise by
       {!destroy} after its synchronization. If the driver refuses that synchronization, {!destroy}
       raises its error, leaving the pointer unfreed and {!Deviceptr.is_freed} false. Freeing it is
-      then up to the caller, who must know that the device is done with it: [mem_free] calls
-      [cuMemFree] at once.
+      then up to the caller.
 
       All three paths follow the retry and concurrency rules of {!Deviceptr.mem_free}. A successful
       enqueue leaves {!Deviceptr.is_freed} true. A deferred free keeps the flag set until the driver
       decides. On refusal, {!destroy} clears it before invoking {!cuda_call_hook}, so the caller or
       the allocation's finalizer can retry with [cuMemFree]. If that finalizer itself deferred the
-      free, no retry remains and the allocation survives until context destruction. *)
+      free, no retry remains and the allocation survives until context destruction.
+
+      The caller must know that nothing else uses the memory, since the library does not check it.
+      Every call that uses it, in any thread, must have returned. Work that uses it on another
+      stream, launches of a graph included, must have finished, or this stream must have been made
+      to wait for it by {!Event.wait}: {!destroy} synchronizes only this stream. No launch of a
+      graph that captured the memory may follow. The work of this stream itself needs no wait: the
+      free comes after it, also while {!destroy} runs, unless the driver refuses to synchronize the
+      stream. Then [mem_free] frees at once, and the device must be done with all of the memory's
+      uses. *)
 
   val memcpy_H_to_D_unsafe :
     dst:Deviceptr.t -> src:unit Ctypes.ptr -> size_in_bytes:int -> t -> unit
@@ -1183,10 +1189,8 @@ module Stream : sig
       deinitialized.
 
       While a thread destroys the stream, other threads, also of different domains, may only:
-      - free memory of the stream that no call uses any more, by {!mem_free} or because a finalizer
-        does. If the driver has refused the synchronization, a finalizer leaves the memory alone,
-        but {!mem_free} frees it at once. So call that here only if you know that the device is done
-        with the memory, or that the synchronization cannot fail;
+      - free memory of the stream, by {!mem_free} under the conditions stated there, or because a
+        finalizer does;
       - call {!destroy} on it too. That returns at once, so maybe before the stream's work is
         finished and the stream is destroyed.
 
