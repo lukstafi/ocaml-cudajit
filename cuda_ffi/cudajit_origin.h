@@ -354,4 +354,39 @@ static inline CUresult cudajit_cuMemFreeAsync_of(CUdeviceptr ptr, const uint64_t
   return status;
 }
 
+/* Frees memory on the default stream of the context of [made_in], and makes the
+   caller's context current again. The driver takes the NULL stream as that of
+   the current context: if that is another one, the free waits for the wrong
+   work, and the memory can be reused while its own context still writes to it.
+
+   Once a reset has ended [made_in], its work is over and cuMemFree is left. If
+   it has also ended [origin], the memory is gone.
+
+   Writes the statuses of the push, the free, the pop and the cuMemFree, which
+   are CUDAJIT_ENDED for a call that is not made. Returns whether the driver
+   refused to free the memory. */
+static inline int cudajit_free_on_default_stream(CUdeviceptr ptr, const uint64_t *origin,
+                                                 const uint64_t *made_in, CUresult *statuses) {
+  CUcontext popped = NULL;
+  int refused = 0;
+  statuses[0] = statuses[1] = statuses[2] = statuses[3] = CUDAJIT_ENDED;
+  cudajit_share(&cudajit_resets_lock);
+  if (cudajit_is_ended(origin)) {
+    /* Nothing to free. */
+  } else if (cudajit_is_ended(made_in)) {
+    statuses[3] = cudajit_free_beside_reset(ptr);
+    refused = statuses[3] != CUDA_SUCCESS;
+  } else {
+    statuses[0] = cuCtxPushCurrent((CUcontext)(uintptr_t)made_in[0]);
+    refused = statuses[0] != CUDA_SUCCESS;
+    if (!refused) {
+      statuses[1] = cuMemFreeAsync(ptr, NULL);
+      refused = statuses[1] != CUDA_SUCCESS;
+      statuses[2] = cuCtxPopCurrent(&popped);
+    }
+  }
+  cudajit_unshare(&cudajit_resets_lock);
+  return refused;
+}
+
 #endif

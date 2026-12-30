@@ -2,6 +2,13 @@
 
 ### Fixed
 
+- `Stream.mem_free Stream.no_stream` frees on the default stream of the context that
+  the memory was made in, and leaves the current context as it was. It used the
+  current context's default stream: if that was another one, the memory could be
+  reused while its own context still wrote to it. `cuda_call_hook` hears of the
+  push and the pop of the context too. If `Device.primary_ctx_reset` has destroyed
+  the context, memory from `Stream.mem_alloc` is freed by `cuMemFree` (#92).
+
 - While a graph capture is open, finalizers no longer release what the driver
   refuses to release then. They leave it to a later garbage collection, when no
   capture is open. The refusal leaked the resource, and mostly made

@@ -395,4 +395,8 @@ module Functions (F : Ctypes.FOREIGN) = struct
       F.(
         cu_deviceptr @-> ptr uint64_t @-> cu_stream @-> ptr uint64_t @-> ptr int
         @-> returning E.cu_result)
+
+  let free_on_default_stream =
+    F.foreign "cudajit_free_on_default_stream"
+      F.(cu_deviceptr @-> ptr uint64_t @-> ptr uint64_t @-> ptr E.cu_result @-> returning int)
 end

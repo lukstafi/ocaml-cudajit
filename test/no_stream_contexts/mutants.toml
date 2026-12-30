@@ -1,0 +1,36 @@
+# Deliberate breakages of the free on [Stream.no_stream] that test_no_stream_contexts must catch, each
+# with the case that must fail (`red`). The head of test/refused_free/mutants.toml says how to run
+# them. Take this directory's file and test, and --red 'Fatal error: exception': the test prints the
+# name of a case on the same line.
+
+[[mutant]]
+name = "An explicit free takes the current context's default stream"
+red = "Memory of no_stream: the memory is reused while the launches are pending"
+file = "src/cuda.ml"
+old = 'if stream == no_stream then free_on_no_stream allocation'
+new = 'if false then free_on_no_stream allocation'
+
+[[mutant]]
+name = "A stream's memory counts as made in the current context"
+red = "Memory of a stream: the memory is reused while the launches are pending"
+file = "src/cuda.ml"
+old = '''
+          origin,
+          fun () -> keep_ctx_alive )'''
+new = '''
+          lookup.made_in,
+          fun () -> keep_ctx_alive )'''
+
+[[mutant]]
+name = "The memory's context stays current"
+red = "Memory of no_stream: the free changes the current context"
+file = "cuda_ffi/cudajit_origin.h"
+old = 'statuses[2] = cuCtxPopCurrent(&popped);'
+new = 'statuses[2] = CUDA_SUCCESS;'
+
+[[mutant]]
+name = "An explicit free does nothing"
+red = "Memory of no_stream: the memory is not freed"
+file = "src/cuda.ml"
+old = 'if stream == no_stream then free_on_no_stream allocation'
+new = 'if stream == no_stream then ()'

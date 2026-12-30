@@ -223,7 +223,6 @@ let is_skipped = function
   | CUDA_ERROR_UNCATEGORIZED 0x10000L (* CUDAJIT_ENDED *) -> true
   | _ -> false
 
-let skipped = CUDA_ERROR_UNCATEGORIZED 0x10000L
 let unless_ended status = if is_skipped status then None else Some status
 let clean_up message status = if not (is_skipped status) then check message status
 let init ?(flags = 0) () = check "cu_init" @@ Cuda.cu_init flags
@@ -250,6 +249,9 @@ type deviceptr =
       origin : origin;
           (* [endless] for memory from [Stream.mem_alloc]. CUDA documents that it belongs to no
              context, and driver 620.70 indeed keeps it allocated over a reset. *)
+      made_in : origin;
+          (* The context whose default stream frees the memory on [no_stream]. Unlike [origin], a
+             reset can end it for memory from [Stream.mem_alloc] too. *)
     }
 
 let sexp_of_deviceptr (Deviceptr { ptr; freed; _ }) =
@@ -2020,30 +2022,18 @@ module Context = struct
     Unsigned.Size_t.to_int !@value
 end
 
-(* Makes the driver call [release] by [with_context], and runs [refused] unless it succeeded, or
-   [ended] if the origin has ended. That returns the status of the [cuMemFree] it makes instead, or
-   [skipped]. Only then does the hook hear of the calls, in the order they were made. An exception
-   from one report hides neither the other reports nor an exception that the caller of this function
-   is already handling. *)
-let release_in_context origin message ~refused ~ended release =
+(* Makes the driver call [release] by [with_context]. Only then does the hook hear of the calls, in
+   the order they were made. An exception from one report hides neither the other reports nor an
+   exception that the caller of this function is already handling. *)
+let release_in_context origin message release =
   let report message = Option.iter (quietly (check message)) in
   let pushed, released = with_context origin release in
-  let freed =
-    match released with
-    | None when pushed = None -> ended ()
-    | Some (status, _) when is_skipped status -> ended ()
-    | Some (CUDA_SUCCESS, _) -> skipped
-    | _ ->
-        refused ();
-        skipped
-  in
   report "cu_ctx_push_current" pushed;
   Option.iter
     (fun (status, restored) ->
       report message (unless_ended status);
       report "cu_ctx_pop_current" (Some restored))
-    released;
-  report "cu_mem_free" (unless_ended freed)
+    released
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
 
@@ -2160,12 +2150,6 @@ module Deviceptr = struct
     let status = Cuda.cu_mem_free_of ptr origin in
     if not (is_skipped status) then check_free allocation "cu_mem_free" status
 
-  (* The same, but leaves the hook to the caller. *)
-  let free_unreported (Deviceptr { ptr; freed; origin }) =
-    let status = Cuda.cu_mem_free_of ptr origin in
-    if not (is_success status || is_skipped status) then Atomic.set freed false;
-    status
-
   let mem_free (Deviceptr { freed; _ } as allocation) =
     if Atomic.compare_and_set freed false true then free_marked allocation
 
@@ -2177,7 +2161,9 @@ module Deviceptr = struct
     let status = Cuda.cu_mem_alloc_in deviceptr (Unsigned.Size_t.of_int size_in_bytes) origin in
     let own () =
       let keep_ctx_alive = find_context lookup in
-      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin } in
+      let result =
+        Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin; made_in = origin }
+      in
       (* The closure is a GC root until [result] is finalized, so the owning context cannot be
          destroyed while the allocation is alive. *)
       Gc.finalise (finalize ~keep:keep_ctx_alive mem_free) result;
@@ -2580,9 +2566,8 @@ module Module = struct
       let lookup = begin_lookup () in
       let origin = lookup.made_in in
       let unload cu_mod =
-        release_in_context origin "cu_module_unload" ~refused:ignore
-          ~ended:(fun () -> skipped)
-          (fun () -> Cuda.cu_module_unload_of cu_mod origin)
+        release_in_context origin "cu_module_unload" (fun () ->
+            Cuda.cu_module_unload_of cu_mod origin)
       in
       let status =
         Cuda.cu_module_load_data_ex_in cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
@@ -2701,7 +2686,9 @@ module Module = struct
     let origin = new_origin () in
     check "cu_module_get_global"
     @@ Cuda.cu_module_get_global_in devptr size_in_bytes module_ name origin;
-    let result = Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin } in
+    let result =
+      Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin; made_in = origin }
+    in
     (* The memory is the module's. The closure is a GC root until [result] is unreachable for good,
        so the module cannot be unloaded while the pointer is alive. A [Gc.finalise] closure would be
        gone after the first finalization, even if another finalizer stored the pointer. *)
@@ -2795,7 +2782,7 @@ module Stream = struct
      synchronized: see [args_lifetimes]. Boundary: no other operation retains its pointers, so using
      the memory for one on another stream is the caller's to order against the free. *)
   let free_ordered ~finalizer origin handle gate allocation =
-    let (Deviceptr { ptr; freed; origin = memory_origin }) = allocation in
+    let (Deviceptr { ptr; freed; origin = memory_origin; _ }) = allocation in
     if Atomic.compare_and_set freed false true then
       match Cuda.cu_mem_free_async_of ptr memory_origin handle origin gate.closed with
       | CUDA_ERROR_UNCATEGORIZED 0x10001L (* CUDAJIT_CLOSED *) ->
@@ -2814,8 +2801,26 @@ module Stream = struct
       | status when is_skipped status -> Deviceptr.free_marked allocation
       | status -> Deviceptr.check_free allocation "cu_mem_free_async" status
 
+  (* Frees on [no_stream], for [mem_free] or for a finalizer, whichever context is current.
+
+     The driver calls are one step in C, so that no hook of another finalizer can change the context
+     between them. Nor can an exception from a finalizer come between a refusal and the note of it,
+     or leave the caller without its context. *)
+  let free_on_no_stream (Deviceptr { ptr; freed; origin; made_in } as allocation) =
+    let statuses = Ctypes.CArray.make Cuda_ffi.Types_generated.cu_result 4 in
+    let written = Ctypes.CArray.start statuses in
+    if Atomic.compare_and_set freed false true then (
+      if Cuda.free_on_default_stream ptr origin made_in written <> 0 then Atomic.set freed false;
+      attempt_all (fun attempt ->
+          List.iteri
+            (fun i message -> attempt (fun () -> clean_up message (Ctypes.CArray.get statuses i)))
+            [ "cu_ctx_push_current"; "cu_mem_free_async"; "cu_ctx_pop_current"; "cu_mem_free" ]));
+    (* On the caller's last use, the finalizer waits until the hook has heard of the free. *)
+    keep_alive allocation
+
   let mem_free stream allocation =
-    free_ordered ~finalizer:false stream.origin stream.stream stream.gate allocation;
+    if stream == no_stream then free_on_no_stream allocation
+    else free_ordered ~finalizer:false stream.origin stream.stream stream.gate allocation;
     (* On the caller's last use, the stream's finalizer waits until the hook has heard of the
        free. *)
     keep_alive stream
@@ -2824,33 +2829,28 @@ module Stream = struct
     let open Ctypes in
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
     let lookup = begin_lookup () in
-    let origin = lookup.made_in in
-    let free, free_dropped, find_context =
+    let free, free_dropped, made_in, find_context =
       if stream != no_stream then
         let { stream = handle; gate; keep_ctx_alive; origin; _ } = stream in
-        (mem_free stream, free_ordered ~finalizer:true origin handle gate, fun () -> keep_ctx_alive)
+        ( mem_free stream,
+          free_ordered ~finalizer:true origin handle gate,
+          origin,
+          fun () -> keep_ctx_alive )
       else
         (* [no_stream] stands for the default stream of whichever context is current, and retains no
            context itself. *)
-        let free (Deviceptr { ptr; freed; _ } as allocation) =
-          if Atomic.compare_and_set freed false true then
-            release_in_context origin "cu_mem_free_async"
-              ~refused:(fun () -> Atomic.set freed false)
-              ~ended:(fun () -> Deviceptr.free_unreported allocation)
-              (fun () ->
-                Cuda.cu_mem_free_async_of ptr endless stream.stream origin stream.gate.closed);
-          keep_alive allocation
-        in
-        (free, free, fun () -> find_context lookup)
+        (free_on_no_stream, free_on_no_stream, lookup.made_in, fun () -> find_context lookup)
     in
     let size = Unsigned.Size_t.of_int size_in_bytes in
     let status =
       with_live_stream ~func:"Stream.mem_alloc" stream (fun handle ->
-          Cuda.cu_mem_alloc_async_in deviceptr size handle origin)
+          Cuda.cu_mem_alloc_async_in deviceptr size handle lookup.made_in)
     in
     let own () =
       let keep_ctx_alive = find_context () in
-      let result = Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin = endless } in
+      let result =
+        Deviceptr { ptr = !@deviceptr; freed = Atomic.make false; origin = endless; made_in }
+      in
       (* The closure retains the owning context, but not [stream]: see [free_gate]. *)
       Gc.finalise (finalize ~keep:keep_ctx_alive free_dropped) result;
       result

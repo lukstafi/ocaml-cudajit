@@ -63,14 +63,14 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     not free that before the last launch of the graph has finished.
 
     The hook can also change the current context. Unloading a module, releasing the delimited events
-    of a stream, and the binding's own free of memory allocated on {!Stream.no_stream}, each need a
-    particular context. They push it, release and pop it before the hook hears of these calls, in
+    of a stream, and freeing memory on {!Stream.no_stream}, explicitly or by the binding, each need
+    a particular context. They push it, release and pop it before the hook hears of these calls, in
     that order, with the caller's context current again. An exception from one of these reports does
-    not stop the others. If {!Device.primary_ctx_reset} has destroyed that context, the memory is
-    freed by [cuMemFree] instead. That too is done before the hook hears of any of these calls, and
-    is the last one it hears of. The finalizer of an unrelated value can still run between the
-    calls. If its hook leaves another context current, the release or the pop applies to that one.
-*)
+    not stop the others. If {!Device.primary_ctx_reset} has destroyed that context, memory from
+    {!Stream.mem_alloc} is freed by [cuMemFree] instead, and the hook hears only of that. Memory
+    from {!Deviceptr.mem_alloc} is gone then, so there is no call to hear of. Except when freeing
+    memory, the finalizer of an unrelated value can still run between the calls. If its hook leaves
+    another context current, the release or the pop applies to that one. *)
 
 val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See
@@ -986,7 +986,14 @@ module Stream : sig
       raises its error, leaving the pointer unfreed and {!Deviceptr.is_freed} false. Freeing it is
       then up to the caller.
 
-      All three paths follow the retry and concurrency rules of {!Deviceptr.mem_free}. A successful
+      On {!no_stream} the memory is freed on the default stream of its own context, whichever is
+      current: the context that was current at {!Deviceptr.mem_alloc} or at {!mem_alloc} on
+      [no_stream], or that of the stream given to {!mem_alloc}. That context is made current for the
+      free, and the caller's again before {!cuda_call_hook} hears of it. If
+      {!Device.primary_ctx_reset} has destroyed it, memory from {!mem_alloc} is freed with
+      [cuMemFree].
+
+      All these paths follow the retry and concurrency rules of {!Deviceptr.mem_free}. A successful
       enqueue leaves {!Deviceptr.is_freed} true. A deferred free keeps the flag set until the driver
       decides. On refusal, {!destroy} clears it before invoking {!cuda_call_hook}, so the caller or
       the allocation's finalizer can retry with [cuMemFree]. If that finalizer itself deferred the
@@ -1052,11 +1059,12 @@ module Stream : sig
   (** The NULL stream which is the main synchronization stream of a device. Manages lifetimes of the
       corresponding kernel launch parameters.
 
-      It stands for the default stream of whichever context is current. What a launch on it uses is
-      retained until the context of that launch is synchronized, by {!Context.synchronize} or by
-      {!synchronize} on [no_stream], or found idle by {!is_ready}. A check in another context does
-      not release it. Until then it also keeps the context of the launch alive.
-      {!Device.primary_ctx_reset} releases what was launched in the primary context.
+      It stands for the default stream of whichever context is current, except in {!mem_free}, where
+      it is that of the memory's context. What a launch on it uses is retained until the context of
+      that launch is synchronized, by {!Context.synchronize} or by {!synchronize} on [no_stream], or
+      found idle by {!is_ready}. A check in another context does not release it. Until then it also
+      keeps the context of the launch alive. {!Device.primary_ctx_reset} releases what was launched
+      in the primary context.
 
       A delimited event on it belongs to the context it was recorded in. Synchronizing that context
       releases it. Synchronizing another one releases it only if a query finds its work finished, so
