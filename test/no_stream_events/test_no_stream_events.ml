@@ -25,13 +25,13 @@ let collect () =
   Gc.full_major ();
   Gc.full_major ()
 
+let fail reason =
+  print_endline ("FAIL: " ^ reason);
+  exit 1
+
 let test name f =
   Printf.printf "%s: %!" name;
-  match f () with
-  | () -> print_endline "PASS"
-  | exception exn ->
-      print_endline ("FAIL: " ^ Printexc.to_string exn);
-      exit 1
+  match f () with () -> print_endline "PASS" | exception exn -> fail (Printexc.to_string exn)
 
 let unreleased () =
   let _, unreleased, _ = Stream.total_unreleased_unfinished_delimited_events Stream.no_stream in
@@ -151,7 +151,8 @@ let () =
         if message = "cu_event_query" then (
           Delimited_event.synchronize event;
           collect ();
-          expect "the context is gone during the release" (!destroyed = 0))
+          (* An exception would only come after the driver call that crashes. *)
+          if !destroyed > 0 then fail "the context is gone during the release")
       in
       with_hook hook Context.synchronize;
       with_hook count_destroyed collect;
