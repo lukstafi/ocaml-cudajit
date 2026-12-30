@@ -203,6 +203,9 @@
   Delimited events report successful release before the hook runs, so
   reentrant cleanup cannot destroy the same event twice.
 
+- The links from `Mem_pool` and `Graph` into NVIDIA's driver API documentation
+  open at the entry they name. Ten of them opened at the top of its page (#45).
+
 ## [0.9.0] 2026-12-01
 
 opam's `cudajit.0.9.0` is built from the tag `0.9.0.1` (2026-12-02), which adds

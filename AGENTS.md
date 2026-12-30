@@ -55,6 +55,8 @@ Two test categories:
 
 What some GPU tests must catch is kept as deliberate breakages of `src/cuda.ml`, in `test/*/mutants.toml`. The head of `test/refused_free/mutants.toml` says how to run them.
 
+No test checks the links into NVIDIA's documentation: `python3 tools/check_doc_links.py` does, and the weekly workflow `doc-links.yml` runs it. Run it when you add one.
+
 ## Dependencies
 
 - `ctypes` and `ctypes-foreign` for C bindings
