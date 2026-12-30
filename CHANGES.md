@@ -2,6 +2,11 @@
 
 ### Fixed
 
+- `Stream.synchronize` no longer crashes the process if a finalizer's
+  `cuda_call_hook` destroys the stream while the call releases its delimited
+  events. `Stream.synchronize` and `Stream.destroy` do not call `cuStreamGetCtx`
+  anymore, so the hook does not hear of it from them (#91).
+
 - The third count of `Stream.total_unreleased_unfinished_delimited_events` is of the
   events whose work is still pending. It was of the unreleased events whose work had
   finished. The interface of `cuda_call_hook` now says that a query answered with

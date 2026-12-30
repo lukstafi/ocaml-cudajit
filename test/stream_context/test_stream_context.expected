@@ -7,5 +7,5 @@ finalizer in no context: PASS
 Stream.synchronize with a raising hook: PASS
 Stream.destroy with a raising hook: PASS
 event recorded in the hook of cu_stream_synchronize: PASS
-event recorded in the hook of cu_stream_get_ctx: PASS
+event recorded in the hook of cu_ctx_push_current: PASS
 event recorded in the hook of cu_ctx_synchronize: PASS

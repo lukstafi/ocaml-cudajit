@@ -1209,9 +1209,9 @@ module Stream : sig
       before its hook runs. The caller's current context stays current, also when the stream belongs
       to another one. The same holds for the stream's finalizer.
 
-      One step can be left out: if the driver refuses to name the stream's context or to make it
-      current, the delimited events are not destroyed, and {!destroy} raises that error. A later
-      {!destroy} does not try again.
+      One step can be left out: if the driver refuses to make the stream's context current, the
+      delimited events are not destroyed, and {!destroy} raises that error. A later {!destroy} does
+      not try again.
 
       If the driver refuses the synchronization, work may outlive the stream, so the retained
       arguments are kept for the rest of the process instead of released, or until

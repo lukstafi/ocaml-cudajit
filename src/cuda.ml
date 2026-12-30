@@ -1547,13 +1547,19 @@ let mark_released event =
   event.owner <- None
 
 (* Returns the status of the driver call, if the event needed one. The hook has yet to hear of it:
-   it can release this event reentrantly, and it can raise, so success is published first. *)
+   it can release this event reentrantly, and it can raise, so success is published first.
+
+   The event counts as released from before the driver call. The generated binding allocates the
+   status after it, and a finalizer's hook that releases the stream's events there would otherwise
+   pass the destroyed handle to the driver. *)
 let destroy_unreleased event =
   if event.is_released then None
-  else
+  else (
+    event.is_released <- true;
     let status = Cuda.cu_event_destroy_of event.event event.origin in
-    if is_success status || is_skipped status then mark_released event;
-    unless_ended status
+    if is_success status || is_skipped status then mark_released event
+    else event.is_released <- false;
+    unless_ended status)
 
 let release_event event = Option.iter (check "cu_event_destroy") (destroy_unreleased event)
 
@@ -1600,12 +1606,13 @@ let release_lifetimes ~completed stream =
       serial >= completed.before || not (Nativeint.equal context (context_address launched_in)))
     stream.args_lifetimes
 
-(* No driver call: a reset has destroyed the events whose origins have ended. *)
+(* No driver call: a reset has destroyed the events whose origins have ended. An event that still
+   has its owner stays, even if it counts as released: the driver can yet refuse to destroy it. *)
 let forget_released stream =
   List.iter
-    (fun (event : delimited_event) -> if is_released event then mark_released event)
+    (fun (event : delimited_event) -> if is_ended event.origin then mark_released event)
     (Atomic.get stream.owned_events);
-  retain_only (fun event -> not event.is_released) stream.owned_events
+  retain_only (fun event -> Option.is_some event.owner) stream.owned_events
 
 let no_stream =
   {
@@ -1683,6 +1690,10 @@ let finished ~attempt events =
    event is released once its own work is finished, since nobody may ever check its context again,
    and the event keeps that alive.
 
+   The driver must not get the stream's handle here: a hook can have destroyed the stream since the
+   check, and [Stream.destroy] calls this too, on a stream already marked as destroyed. The origins
+   of the events name their contexts.
+
    Every call is reported even if the hook raises or the driver refuses one, and the first exception
    is raised at the end. An event that was not destroyed stays with the stream, for the next
    synchronization. *)
@@ -1697,18 +1708,7 @@ let release_stream ~completed stream =
   in
   attempt_all (fun attempt ->
       let report message = Option.iter (fun status -> attempt (fun () -> check message status)) in
-      (* The driver would name the current context for [no_stream], and a hook may have changed that
-         since the check. *)
-      (if stream == no_stream || covered = [] then destroy_events ~report stream covered
-       else
-         let context = new_origin () in
-         let status =
-           unless_ended (Cuda.cu_stream_get_ctx_of stream.stream stream.origin context)
-         in
-         keep_alive stream;
-         report "cu_stream_get_ctx" status;
-         if status = Some CUDA_SUCCESS then destroy_events ~report stream covered
-         else forget_released stream);
+      destroy_events ~report stream covered;
       destroy_events ~report stream (finished ~attempt others);
       keep_alive owners)
 

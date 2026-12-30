@@ -308,20 +308,6 @@ static inline CUresult cudajit_cuCtxPushCurrent_of(const uint64_t *origin) {
   return status;
 }
 
-/* Writes the origin of what is made in the context of [stream], a stream of the
-   given origin. */
-static inline CUresult cudajit_cuStreamGetCtx_of(CUstream stream, const uint64_t *origin,
-                                                 uint64_t *context_origin) {
-  CUcontext context = NULL;
-  CUresult status = CUDAJIT_ENDED;
-  cudajit_share(&cudajit_resets_lock);
-  if (!cudajit_is_ended(origin)) status = cuStreamGetCtx(stream, &context);
-  context_origin[0] = (uint64_t)(uintptr_t)context;
-  context_origin[1] = cudajit_resets;
-  cudajit_unshare(&cudajit_resets_lock);
-  return status;
-}
-
 /* For a constructor that also records the event. */
 static inline CUresult cudajit_cuEventRecordWithFlags_of(CUevent event, CUstream stream,
                                                          unsigned int flags,
