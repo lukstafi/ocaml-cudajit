@@ -15,13 +15,27 @@ let[@inline never] get_global ptx = fst (Module.get_global (load ptx) ~name:"cou
 
 (* A finalizer makes the value from [make] reachable again. What the driver call [release] ends must
    stay for as long as the value is stored, and be released after that. [during] runs the drop and
-   the collection that stores the value, and [use] uses it then. *)
-let test_stored_by_finalizer ?(during = fun collect -> collect ()) ?(use = ignore) name ~release
-    make =
-  (* Whether the driver accepted each release, latest first. *)
-  let releases = ref [] in
+   the collection that stores the value. With [~free:(call, run)], the driver must refuse the [call]
+   of the library's finalizer then, and accept the one that [run] makes later. *)
+let test_stored_by_finalizer ?(during = fun collect -> collect ()) ?free name ~release make =
+  let refused = Option.map fst free in
+  (* What the driver answered to these two calls, latest first. *)
+  let calls = ref [] in
   let hook ~message ~status =
-    if message = release then releases := is_success status :: !releases
+    if message = release || Some message = refused then
+      calls := (message ^ if is_success status then "" else " refused") :: !calls
+  in
+  let expect moment expected =
+    if List.rev !calls <> expected then
+      failwith
+        (Printf.sprintf "%s: %s the driver calls were [%s], not [%s]" name moment
+           (String.concat "; " (List.rev !calls))
+           (String.concat "; " expected))
+  in
+  let while_stored, after =
+    match refused with
+    | None -> ([], [ release ])
+    | Some call -> ([ call ^ " refused" ], [ call ^ " refused"; call; release ])
   in
   let held = ref None and stored = ref None in
   let[@inline never] make_and_hold () =
@@ -37,8 +51,8 @@ let test_stored_by_finalizer ?(during = fun collect -> collect ()) ?(use = ignor
     match !stored with
     | None -> failwith (name ^ ": the value's own finalizer did not run")
     | Some value ->
-        if !releases <> [] then failwith (name ^ ": " ^ release ^ " while the value was stored");
-        use value
+        expect "while the value was stored" while_stored;
+        Option.iter (fun (_, free) -> free value) free
   in
   cuda_call_hook := Some hook;
   make_and_hold ();
@@ -49,8 +63,7 @@ let test_stored_by_finalizer ?(during = fun collect -> collect ()) ?(use = ignor
   stored := None;
   collect ();
   cuda_call_hook := None;
-  if !releases <> [ true ] then
-    failwith (name ^ ": no single successful " ^ release ^ " after the drop");
+  expect "after the drop" after;
   Printf.printf "%s: PASS\n%!" name
 
 (* Runs [f] during a capture that the library does not know of, so its finalizers do not wait, and
@@ -70,8 +83,8 @@ let during_foreign_capture f =
   check "cuStreamDestroy" (Driver.cu_stream_destroy stream)
 
 (* The same for a pointer to memory in a context of its own, when the driver refuses the free of the
-   library's finalizer. *)
-let test_refused_free name device alloc free =
+   library's finalizer, a call of [message]. *)
+let test_refused_free name device ~message alloc free =
   let size_in_bytes = 32 in
   let make () =
     let own = Context.create [] device in
@@ -80,12 +93,8 @@ let test_refused_free name device alloc free =
     ignore (Sys.opaque_identity own);
     ptr
   in
-  let use ptr =
-    if Deviceptr.is_freed ptr then failwith (name ^ ": the driver did not refuse the free");
-    free ptr;
-    if not (Deviceptr.is_freed ptr) then failwith (name ^ ": the stored pointer was not freed")
-  in
-  test_stored_by_finalizer name ~release:"cu_ctx_destroy" ~during:during_foreign_capture ~use make
+  test_stored_by_finalizer name ~release:"cu_ctx_destroy" ~during:during_foreign_capture
+    ~free:(message, free) make
 
 let free_async = "cu_mem_free_async"
 
@@ -212,9 +221,9 @@ let () =
       test_stored_by_finalizer name ~release (fun () ->
           Module.get_function (load ptx) ~name:"touch"));
   stored "Deviceptr.mem_alloc, stored when its free is refused" (fun name ->
-      test_refused_free name device Deviceptr.mem_alloc Deviceptr.mem_free);
+      test_refused_free name device ~message:"cu_mem_free" Deviceptr.mem_alloc Deviceptr.mem_free);
   stored "Stream.mem_alloc on no_stream, stored when its free is refused" (fun name ->
-      test_refused_free name device
+      test_refused_free name device ~message:free_async
         (fun ~size_in_bytes ->
           let ptr = Stream.mem_alloc Stream.no_stream ~size_in_bytes in
           Context.synchronize ();
@@ -223,7 +232,7 @@ let () =
   (* The destruction of the stream leaves [cuMemFree] to the finalizer, which any capture
      forbids. *)
   stored "Stream.mem_alloc, stored when its free is refused" (fun name ->
-      test_refused_free name device
+      test_refused_free name device ~message:"cu_mem_free"
         (fun ~size_in_bytes ->
           let stream = Stream.create () in
           let ptr = Stream.mem_alloc stream ~size_in_bytes in
