@@ -45,8 +45,8 @@ hook raised after the begin and after the end: PASS
 a release's hook begins a capture: PASS
 end overlapped by a begin on another stream: PASS
 release overlapped by a collection: PASS
-a stream saved by a finalizer begins a capture: PASS
 memory saved by a finalizer is captured: PASS
+a stream saved by a finalizer begins a capture: PASS
 invalidated capture: PASS
 capturing stream destroyed: PASS
 capturing stream collected: PASS

@@ -520,13 +520,6 @@ let () =
         f value
   in
   let stream = new_stream () in
-  case "a stream saved by a finalizer begins a capture" ~own:destroyed_capturing both (fun () ->
-      let saved = saved_by_finalizer (fun () -> Stream.create ()) in
-      Graph.begin_capture stream;
-      collect_during_capture ();
-      use saved Graph.begin_capture;
-      end_capture stream);
-  let stream = new_stream () in
   let kernel = keep_for_good (Module.get_function (Module.load_data_ex ptx []) ~name:"probe") in
   case "memory saved by a finalizer is captured"
     ~own:[ "cu_stream_synchronize"; "cu_graph_destroy"; "cu_mem_free" ] [] (fun () ->
@@ -542,6 +535,13 @@ let () =
       collect ();
       require "freed before the graph" (!calls = [ "cu_stream_synchronize" ]);
       ignore (Sys.opaque_identity graph));
+  let stream = new_stream () in
+  case "a stream saved by a finalizer begins a capture" ~own:destroyed_capturing both (fun () ->
+      let saved = saved_by_finalizer (fun () -> Stream.create ()) in
+      Graph.begin_capture stream;
+      collect_during_capture ();
+      use saved Graph.begin_capture;
+      end_capture stream);
   let explicit = Deviceptr.mem_alloc ~size_in_bytes in
   let stream = new_stream () in
   case "invalidated capture" ~own:[ "cu_mem_free refused" ] both (fun () ->

@@ -51,13 +51,14 @@ edits = [
   { file = "src/cuda.ml", old = 'let rec finalize ?', new = '''
 let queue = ref []
 let finalize ?''' },
-  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else queue := (fun () -> quietly cleanup value) :: !queue;' },
+  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else queue := (fun () -> quietly cleanup value; ignore (Sys.opaque_identity keep)) :: !queue;' },
   { file = "src/cuda.ml", old = 'then Atomic.decr open_captures', new = '''
 then (
       Atomic.decr open_captures;
-      let releases = !queue in
-      queue := [];
-      List.iter (fun release -> release ()) releases)''' },
+      if Atomic.get open_captures = 0 then (
+        let releases = !queue in
+        queue := [];
+        List.iter (fun release -> release ()) releases))''' },
 ]
 
 [[mutant]]
@@ -76,7 +77,7 @@ new = 'then Atomic.set open_captures 0'
 
 [[mutant]]
 name = "A dropped capturing stream waits for itself"
-red = "only capture's stream collected"
+red = "a stream saved by a finalizer begins a capture"
 file = "src/cuda.ml"
 old = 'let exempt stream = Atomic.get stream.captures > 0 in'
 new = 'let exempt _ = false in'
