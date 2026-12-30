@@ -23,3 +23,5 @@ Deviceptr.memcpy_D_to_D, destination: PASS
 Deviceptr.memcpy_D_to_D, source: PASS
 Deviceptr.memcpy_peer, destination: PASS
 Deviceptr.memcpy_peer, source: PASS
+Stream.memset_d8 of a global: PASS
+Deviceptr.memset_d8 of a global: PASS

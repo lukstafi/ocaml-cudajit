@@ -830,7 +830,10 @@ module Module : sig
   val get_global : t -> name:string -> Deviceptr.t * Unsigned.size_t
   (** See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MODULE.html#group__cuda__module_1gaf3e43672e26073b1081476dbf47a86ab}
-       cuModuleGetGlobal}. *)
+       cuModuleGetGlobal}.
+
+      The memory belongs to the module. The pointer retains the module, so the module is not
+      finalized (unloaded) while the pointer is reachable. *)
 
   (** How the occupancy calculator handles special cases; the empty flag list is
       [CU_OCCUPANCY_DEFAULT]. See

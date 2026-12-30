@@ -109,18 +109,6 @@ let[@inline never] record_and_drop kernel =
   launch kernel stream [ Stream.mem_alloc stream ~size_in_bytes ];
   Delimited_event.record stream
 
-(* Collects at every allocation of [f], also between reading a stream's handle and the driver call
-   that uses it. OCaml 5.0 to 5.2 lack Memprof. *)
-let collecting_at_allocations f =
-  let on_alloc _ =
-    Gc.full_major ();
-    None
-  in
-  let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
-  match ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker) with
-  | exception Failure _ -> f ()
-  | () -> Fun.protect ~finally:Gc.Memprof.stop f
-
 let () =
   init ();
   let ctx = Context.get_primary (Device.get ~ordinal:0) in
@@ -226,7 +214,7 @@ let () =
     in
     let[@inline never] run () =
       let stream = Stream.create () in
-      collecting_at_allocations (fun () -> run stream)
+      Test_support.collecting_at_allocations (fun () -> run stream)
     in
     test name ~on_call ~accept:[ clean_up ] run;
     if not !returned then failwith (name ^ ": no such call")

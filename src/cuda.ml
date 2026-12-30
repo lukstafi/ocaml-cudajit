@@ -2632,7 +2632,11 @@ module Module = struct
     let origin = new_origin () in
     check "cu_module_get_global"
     @@ Cuda.cu_module_get_global_in devptr size_in_bytes module_ name origin;
-    (Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin }, !@size_in_bytes)
+    let result = Deviceptr { ptr = !@devptr; freed = Atomic.make false; origin } in
+    (* The memory is the module's. The closure is a GC root until [result] is finalized, so the
+       module cannot be unloaded while the pointer is alive. *)
+    Gc.finalise (fun _ -> keep_alive module_) result;
+    (result, !@size_in_bytes)
 
   type occupancy_flag = DISABLE_CACHING_OVERRIDE
 

@@ -1,78 +1,66 @@
 (* An operation on the last use of a device pointer keeps it alive until its driver call has
-   returned: a collection inside the operation does not free the memory. *)
+   returned: a collection inside the operation does not free the memory. A failing case ends the
+   program, so run them one by one, giving the name, to see which ones fail. *)
 open Cuda
 
-let source = {|extern "C" __global__ void touch(unsigned *data) { data[0] += 1; }|}
+let source =
+  {|__device__ unsigned counter[8];
+extern "C" __global__ void touch(unsigned *data) { data[0] += counter[0]; }|}
 
-let compile () =
-  let ptx = Nvrtc.compile_to_ptx ~cu_src:source ~name:"touch" ~options:[] ~with_debug:false in
-  Module.get_function (Module.load_data_ex ptx []) ~name:"touch"
-
+let compile () = Nvrtc.compile_to_ptx ~cu_src:source ~name:"touch" ~options:[] ~with_debug:false
+let load ptx = Module.load_data_ex ptx []
+let[@inline never] get_global ptx = fst (Module.get_global (load ptx) ~name:"counter")
 let free_async = "cu_mem_free_async"
 
-(* Collects at every allocation of [f], also between reading a pointer's address and the driver call
-   that uses it. OCaml 5.0 to 5.2 lack Memprof. *)
-let collecting_at_allocations f =
-  let on_alloc _ =
-    Gc.full_major ();
-    None
-  in
-  let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
-  match ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker) with
-  | exception Failure _ -> f ()
-  | () -> Fun.protect ~finally:Gc.Memprof.stop f
-
-let failed = ref false
+(* The one case to run, if given. *)
+let only = if Array.length Sys.argv > 1 then Some Sys.argv.(1) else None
 
 let () =
   init ();
   let ctx = Context.get_primary (Device.get ~ordinal:0) in
   Context.set_current ctx;
-  let kernel = compile () in
+  let ptx = compile () in
+  let kernel = Module.get_function (load ptx) ~name:"touch" in
   let stream = Stream.create () in
   let size_in_bytes = 32 in
   let kept = Stream.mem_alloc stream ~size_in_bytes in
   let host =
     Bigarray.genarray_of_array1 (Bigarray.Array1.create Bigarray.char Bigarray.c_layout 16)
   in
-  (* Runs [run] on the last use of a pointer, and tells whether the driver call [operation] or the
-     free came first. The memory comes from the stream's pool, which keeps it mapped until a
-     synchronization, so that a failing case does no harm to those after it. *)
-  let last_use ?(refused = false) name operation run =
-    let returned = ref false and freed = ref false and freed_first = ref false in
-    (* Allocates nothing: a collection here could finalize the pointer, which is fine once the call
-       has returned. *)
+  let alloc () = Stream.mem_alloc stream ~size_in_bytes in
+  (* Runs [run] on the last use of the pointer from [make], and checks that the driver call
+     [operation] comes before [release], the one that ends the memory. *)
+  let last_use ?(refused = false) ?(make = alloc) ?(release = free_async) name operation run =
+    let returned = ref false and released = ref false in
+    (* Allocates nothing unless it fails: a collection here could finalize the pointer, which is
+       fine once the call has returned. *)
     let hook ~message ~status:_ =
       if message = operation then returned := true
-      else if message = free_async then (
-        freed := true;
-        if not !returned then freed_first := true)
+      else if message = release then
+        if !returned then released := true
+        else (
+          (* The operation must not reach the driver now: the address is dead. *)
+          prerr_endline (name ^ ": FAIL, released before the call returned");
+          exit 2)
     in
     let[@inline never] run () =
-      let ptr = Stream.mem_alloc stream ~size_in_bytes in
-      collecting_at_allocations (fun () -> run ptr)
+      let ptr = make () in
+      Test_support.collecting_at_allocations (fun () -> run ptr)
     in
-    cuda_call_hook := Some hook;
-    let outcome =
-      match run () with
-      | () -> None
-      | exception Cuda_error { message; _ } -> Some message
-      | exception Use_after_free { func; _ } -> Some func
-    in
-    (* Lets go of what a launch retains. *)
-    Stream.synchronize stream;
-    Gc.full_major ();
-    Gc.full_major ();
-    cuda_call_hook := None;
-    let verdict =
-      if !freed_first then "FAIL, freed before the call returned"
-      else if outcome <> if refused then Some operation else None then
-        "FAIL, unexpected outcome of the call"
-      else if not (!returned && !freed) then "FAIL, a missing call"
-      else "PASS"
-    in
-    if verdict <> "PASS" then failed := true;
-    Printf.printf "%s: %s\n%!" name verdict
+    if Option.fold only ~none:true ~some:(String.equal name) then (
+      cuda_call_hook := Some hook;
+      let refusal =
+        match run () with () -> None | exception Cuda_error { message; _ } -> Some message
+      in
+      (* Lets go of what a launch retains. *)
+      Stream.synchronize stream;
+      Gc.full_major ();
+      Gc.full_major ();
+      cuda_call_hook := None;
+      if refusal <> if refused then Some operation else None then
+        failwith (name ^ ": unexpected outcome of the call");
+      if not (!returned && !released) then failwith (name ^ ": a missing call");
+      Printf.printf "%s: PASS\n%!" name)
   in
   let zero8 = Unsigned.UChar.zero
   and zero16 = Unsigned.UShort.zero
@@ -131,7 +119,13 @@ let () =
       Deviceptr.memcpy_peer ~size_in_bytes ~dst ~dst_ctx:ctx ~src:kept ~src_ctx:ctx ());
   last_use "Deviceptr.memcpy_peer, source" "cu_memcpy_peer" (fun src ->
       Deviceptr.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx:ctx ~src ~src_ctx:ctx ());
-  (* The asynchronous copies used them. *)
-  ignore (Sys.opaque_identity (host, kept));
-  Stream.destroy stream;
-  if !failed then exit 1
+  (* The module owns this memory, and nothing else holds it. *)
+  let last_use_of_global = last_use ~make:(fun () -> get_global ptx) ~release:"cu_module_unload" in
+  last_use_of_global "Stream.memset_d8 of a global" "cu_memset_d8_async" (fun ptr ->
+      Stream.memset_d8 ptr zero8 ~length:16 stream);
+  last_use_of_global "Deviceptr.memset_d8 of a global" "cu_memset_d8" (fun ptr ->
+      Deviceptr.memset_d8 ptr zero8 ~length:16);
+  (* The asynchronous copies used [host] and [kept]. The unloading of the kernel's module would look
+     like that of a global's. *)
+  ignore (Sys.opaque_identity (host, kept, kernel));
+  Stream.destroy stream
