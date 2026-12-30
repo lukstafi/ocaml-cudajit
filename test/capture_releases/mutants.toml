@@ -163,6 +163,6 @@ new = 'ignore !began'
 name = "Contexts wait"
 red = "contexts do not wait"
 edits = [
-  { file = "src/cuda.ml", old = '(quietly (fun () ->', new = '((fun release () -> if Atomic.get open_captures = 0 then quietly release ()) (fun () ->' },
+  { file = "src/cuda.ml", old = 'quietly (fun () -> destroy @@', new = '(fun release () -> if Atomic.get open_captures = 0 then quietly release ()) (fun () -> destroy @@' },
   { file = "src/cuda.ml", old = '(quietly release) ctx;', new = '(fun () -> if Atomic.get open_captures = 0 then quietly release ()) ctx;' },
 ]
