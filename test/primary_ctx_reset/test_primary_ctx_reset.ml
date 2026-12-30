@@ -933,6 +933,14 @@ let free_memory_in_calls =
           let other = Deviceptr.mem_alloc ~size_in_bytes in
           (ptr, call ptr other (Stream.create ()))) )
   in
+  let launch suffix param =
+    case ~arg:("kernel (from 0) parameter 0" ^ suffix) "Stream.launch_kernel" "cu_launch_kernel"
+      (fun ptr _ stream ->
+        let kernel = Module.get_function (compile ()) ~name:"set_one" in
+        fun () ->
+          Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
+            [ param ptr ])
+  in
   [
     case ~arg:"dst" "Deviceptr.memcpy_H_to_D" "cu_memcpy_H_to_D" (fun ptr _ _ () ->
         Deviceptr.memcpy_H_to_D ~dst:ptr ~src:host ());
@@ -966,12 +974,8 @@ let free_memory_in_calls =
         Stream.memset_d16 ptr u16 ~length:4 stream);
     case "Stream.memset_d32" "cu_memset_d32_async" (fun ptr _ stream () ->
         Stream.memset_d32 ptr u32 ~length:4 stream);
-    case ~arg:"kernel (from 0) parameter 0" "Stream.launch_kernel" "cu_launch_kernel"
-      (fun ptr _ stream ->
-        let kernel = Module.get_function (compile ()) ~name:"set_one" in
-        fun () ->
-          Stream.launch_kernel kernel ~grid_dim_x:1 ~block_dim_x:1 ~shared_mem_bytes:0 stream
-            [ Stream.Tensor ptr ]);
+    launch "" (fun ptr -> Stream.Tensor ptr);
+    launch " (base)" (fun ptr -> Stream.Tensor_at (Deviceptr.offset ptr ~bytes:4));
   ]
 
 (* A finalizer frees a stream's memory at each allocation of the stream's destruction, which finds

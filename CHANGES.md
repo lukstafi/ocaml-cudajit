@@ -7,7 +7,7 @@
   destroys the stream or the graph before the driver call. The driver could get
   the destroyed handle, which can crash the process (#72).
 
-- The calls that use a `Deviceptr` raise `Use_after_free` if a finalizer's
+- The calls that take a `Deviceptr` raise `Use_after_free` if a finalizer's
   `cuda_call_hook` frees it while they prepare the driver call. The driver could
   get the freed address (#72).
 
