@@ -1435,16 +1435,22 @@ module Delimited_event : sig
   (** Returns true if the delimited event is already released using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html#group__cuda__event_1ga593ec73a8ec5a5fc031311d3e4dca1ef}
        cuEventDestroy}. The event will be released by {!synchronize} and {!Stream.synchronize}. Also
-      true once {!Device.primary_ctx_reset} has destroyed the event. *)
+      true once {!Device.primary_ctx_reset} has destroyed the event.
+
+      It is true while a release is in progress too. On a non-success status it becomes false again
+      before {!cuda_call_hook} runs for that release, allowing a later synchronization to retry. So
+      a finalizer's hook or another thread that runs during the release can read [true], and find
+      {!query}, {!synchronize} and {!wait} making no driver call, for an event that the driver then
+      refuses to destroy. *)
 
   val query : t -> bool
-  (** See {!Event.query}. [query event] returns [true] when [event] is already released. *)
+  (** See {!Event.query}. [query event] returns [true] if [is_released event]. *)
 
   val synchronize : t -> unit
-  (** See {!Event.synchronize}. [synchronize event] is a no-op if [event] is already released. *)
+  (** See {!Event.synchronize}. [synchronize event] is a no-op if [is_released event]. *)
 
   val wait : ?external_:bool -> Stream.t -> t -> unit
-  (** See {!Event.wait}. [wait stream event] is a no-op if [event] is already released. *)
+  (** See {!Event.wait}. [wait stream event] is a no-op if [is_released event]. *)
 end
 
 (** CUDA graphs: capture a sequence of stream operations once, then replay it with a single launch
