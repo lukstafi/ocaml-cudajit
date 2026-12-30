@@ -1321,24 +1321,24 @@ module Mem_pool : sig
   type t
   (** A handle to a CUDA stream-ordered memory pool. Handles returned by {!get_default} and
       {!get_current} are borrowed from the device and carry no destructor. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1ga3b96b1ef79f0cb312b51169e9f50e722}
        CUmemoryPool}. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
   val get_default : Device.t -> t
   (** Returns the default memory pool for the device. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__DEVICE.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__DEVICE.html#group__cuda__device_1gac8bca3c97a78816303b8aa5773b741f2}
        cuDeviceGetDefaultMemPool}. *)
 
   val get_current : Device.t -> t
   (** Returns the current memory pool for the device (the default pool unless another pool was set
       on the device). See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__DEVICE.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__DEVICE.html#group__cuda__device_1gadf186e9559d53a5eb18e572d48c1121b}
        cuDeviceGetMemPool}. *)
 
   (** Memory-pool byte-count statistics and release-threshold configuration. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1ga5af6ea9ddd7633be98cb7de1bbf1d9f0}
        CUmemPool_attribute}. *)
   type attribute =
     | RELEASE_THRESHOLD
@@ -1360,14 +1360,14 @@ module Mem_pool : sig
   val get_attribute : t -> attribute -> Unsigned.uint64
   (** Queries a 64-bit unsigned byte-count attribute of the memory pool. Raises {!Cuda_error} if the
       driver query fails. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1gad45ea7c43e4a1add4b971d06fa72eda4}
        cuMemPoolGetAttribute}. *)
 
   val set_release_threshold : t -> Unsigned.uint64 -> unit
   (** Sets [RELEASE_THRESHOLD] (in bytes) on the memory pool. Pass [Unsigned.UInt64.max_int] to keep
       all reserved backing memory until explicitly trimmed or released. Raises {!Cuda_error} if the
       driver call fails. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga223e786cb217709235a06e41bccaec00}
        cuMemPoolSetAttribute}. *)
 end
 
@@ -1492,12 +1492,12 @@ module Graph : sig
       stream cannot free what a replayed launch still needs. It retains nothing for other captured
       operations: the caller must keep the memory of a copy or a memset alive, on the host (see
       {!Stream.memcpy_H_to_D}) and on the device. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1ga69f555c38df5b3fa1ed25efef794739a}
        CUgraph}. *)
 
   type exec
   (** An instantiated, executable graph; retains the captured launches' resources like {!t}. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1gaf0abeceeaa9f0a39592fe36a538ea1f0}
        CUgraphExec}. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
@@ -1584,7 +1584,7 @@ module Graph : sig
   (** Eagerly destroys the executable graph. Idempotent; the finalizer covers the non-eager case. *)
 
   (** Graph asynchronous-allocator byte-count statistics. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1ga5f76366f87bbdf761007768fe30a57db}
        CUgraphMem_attribute}. *)
   type mem_attribute =
     | USED_MEM_CURRENT  (** Amount of memory in bytes currently associated with graphs. *)
@@ -1601,6 +1601,6 @@ module Graph : sig
   val get_mem_attribute : Device.t -> mem_attribute -> Unsigned.uint64
   (** Queries a 64-bit unsigned byte-count attribute of a device's CUDA graph asynchronous
       allocator. Raises {!Cuda_error} if the driver query fails. See
-      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html}
+      {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html#group__cuda__graph_1ga359903c2447ac22b4e1a0dce26adfef5}
        cuDeviceGetGraphMemAttribute}. *)
 end
