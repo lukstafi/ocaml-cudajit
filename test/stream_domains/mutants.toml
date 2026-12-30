@@ -52,3 +52,19 @@ new = '''
                 ignore old;
                 if false then defer ();
                 Atomic.set gate.deferred_frees (Deferred (allocation :: ptrs))'''
+
+[[mutant]]
+name = "A finalizer that finds the stream closed does not free"
+red = "a deferred free is lost"
+file = "src/cuda.ml"
+old = '            match Atomic.get gate.deferred_frees with'
+new = '''
+            match Atomic.get gate.deferred_frees with
+            | Deferred _ when finalizer -> ()'''
+
+[[mutant]]
+name = "The start of a destruction cannot be seen"
+red = "timed out: the destruction starts"
+file = "src/cuda.ml"
+old = 'Atomic.decr total_live_streams;'
+new = 'ignore total_live_streams;'

@@ -933,6 +933,8 @@ module Stream : sig
       thread has a current context of its own, to be set by {!Context.set_current}. The rest is the
       caller's duty. It is not checked, and neglecting it can crash the process or free memory in
       use:
+      - Free memory only when every call that uses it has returned, in any thread. A free that runs
+        beside such a call can reach the driver first.
       - Synchronizing the stream destroys its delimited events, and synchronizing one of these
         destroys that one. Meanwhile no other thread may use these events, nor synchronize the
         stream too if it has unreleased ones.
@@ -971,8 +973,9 @@ module Stream : sig
   val mem_free : t -> Deviceptr.t -> unit
   (** See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MALLOC__ASYNC.html#group__cuda__malloc__async_1ga41acf4131f672a2a75cd93d3241f10cf}
-       cuMemFreeAsync}. If the stream's destruction has started (see {!destroy}), the pointer is
-      instead freed with
+       cuMemFreeAsync}. Every call that uses the pointer, in any thread, must have returned before.
+      Once {!destroy} has closed the stream to this, soon after it starts, the pointer is instead
+      freed with
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
        cuMemFree} once the stream has been drained: immediately if it already has been, otherwise by
       {!destroy} after its synchronization. If the driver refuses that synchronization, {!destroy}
@@ -1180,7 +1183,10 @@ module Stream : sig
       deinitialized.
 
       While a thread destroys the stream, other threads, also of different domains, may only:
-      - free memory of the stream, by {!mem_free} or because a finalizer does;
+      - free memory of the stream that no call uses any more, by {!mem_free} or because a finalizer
+        does. If the driver has refused the synchronization, a finalizer leaves the memory alone,
+        but {!mem_free} frees it at once. So call that here only if you know that the device is done
+        with the memory, or that the synchronization cannot fail;
       - call {!destroy} on it too. That returns at once, so maybe before the stream's work is
         finished and the stream is destroyed.
 
@@ -1189,9 +1195,10 @@ module Stream : sig
       driver can get the destroyed handle, which can crash the process or reach a newer stream. This
       also holds for {!launch_kernel} and the others that check right before the driver call.
 
-      Passing a destroyed stream to any other function in this library raises {!Use_after_free},
-      except {!mem_free} and {!total_unreleased_unfinished_delimited_events}. Destroying
-      {!no_stream} is a no-op. *)
+      A call that begins after the stream was destroyed never passes it to the driver. {!mem_free}
+      frees without it, and any other call that needs it raises {!Use_after_free}. The call can
+      raise for an invalid argument first, or return if it has nothing to ask the driver, as
+      {!Delimited_event.wait} on a released event does. Destroying {!no_stream} is a no-op. *)
 
   val get_context : t -> Context.t
   (** See

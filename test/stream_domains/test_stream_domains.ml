@@ -21,6 +21,13 @@ extern "C" __global__ void count(unsigned *total) { ++*total; }|}
 
 let failf format = Printf.ksprintf failwith format
 
+let wait_until what condition =
+  let deadline = Unix.gettimeofday () +. 10. in
+  while not (condition ()) do
+    if Unix.gettimeofday () > deadline then failf "timed out: %s" what;
+    Domain.cpu_relax ()
+  done
+
 (* The frees that the hook heard of in one domain, which is the one that made the driver call. *)
 type heard = { async : int Atomic.t; sync : int Atomic.t }
 
@@ -52,9 +59,7 @@ let race ctx ~free ~destroy =
                 Context.set_current ctx;
                 free ~get_ready by_destroyer by_other))
       in
-      while not (Atomic.get ready) do
-        Domain.cpu_relax ()
-      done;
+      wait_until "the other domain is ready" (fun () -> Atomic.get ready);
       let destroyed = try Ok (destroy by_other) with exn -> Error exn in
       Domain.join other;
       Result.iter_error raise destroyed);
@@ -102,12 +107,12 @@ let test_held ctx ~hold ~release =
   let live = Stream.get_total_live_streams () in
   let free ~get_ready by_destroyer by_other =
     Fun.protect ~finally:(fun () -> launch release releasing released) @@ fun () ->
-    let[@inline never] drop () = ignore (Stream.mem_alloc stream ~size_in_bytes:4 : Deviceptr.t) in
-    drop ();
+    (* Allocated here, since a finalizer runs in the domain that attached it. *)
+    let dropped = ref (Some (Stream.mem_alloc stream ~size_in_bytes:4)) in
+    let finalized = ref false in
+    Option.iter (Gc.finalise (fun _ -> finalized := true)) !dropped;
     get_ready ();
-    while Stream.get_total_live_streams () = live do
-      Domain.cpu_relax ()
-    done;
+    wait_until "the destruction starts" (fun () -> Stream.get_total_live_streams () < live);
     (* The count goes down just before the stream closes, so the first frees can still be direct. *)
     let rec free_until_deferred = function
       | [] -> failwith "no free was deferred"
@@ -122,8 +127,12 @@ let test_held ctx ~hold ~release =
     let rest = free_until_deferred ptrs in
     let direct = Atomic.get by_other.async in
     List.iter (Stream.mem_free stream) rest;
+    (* Reachable until here, so its finalizer cannot have made one of the direct frees. *)
+    ignore (Sys.opaque_identity !dropped);
+    dropped := None;
     Gc.full_major ();
     Gc.full_major ();
+    if not !finalized then failwith "the dropped allocation is not finalized";
     Stream.destroy stream;
     if Atomic.get by_other.async <> direct then failwith "a direct free after a deferred one";
     if Atomic.get by_other.sync + Atomic.get by_destroyer.sync <> 0 then
@@ -132,8 +141,8 @@ let test_held ctx ~hold ~release =
   let by_destroyer, by_other = race ctx ~free ~destroy:(fun _ -> Stream.destroy stream) in
   if not (List.for_all Deviceptr.is_freed ptrs) then failwith "a free is not marked";
   let deferred = Atomic.get by_destroyer.sync in
-  (* One more for the dropped allocation. *)
-  if Atomic.get by_other.async + deferred <> List.length ptrs + 1 then
+  (* The dropped allocation is one more. *)
+  if deferred <> List.length ptrs - Atomic.get by_other.async + 1 then
     failwith "a deferred free is lost";
   Stream.destroy releasing;
   Deviceptr.mem_free released;
@@ -161,9 +170,8 @@ let test_race ctx =
           (fun () -> List.iter (Stream.mem_free stream) first)
       in
       let destroy by_other =
-        while Atomic.get freeing && Atomic.get by_other.async < trial mod frees do
-          Domain.cpu_relax ()
-        done;
+        wait_until "the frees start" (fun () ->
+            (not (Atomic.get freeing)) || Atomic.get by_other.async >= trial mod frees);
         Stream.destroy stream
       in
       let by_destroyer, by_other = race ctx ~free ~destroy in
