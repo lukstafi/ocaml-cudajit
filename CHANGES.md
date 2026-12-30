@@ -60,6 +60,11 @@
   the bigarray for a `Stream` copy, and that a graph retains nothing for the
   copies and memsets captured into it (#77).
 
+- The interface says when `Deviceptr.mem_free` may be called: once all work that
+  uses the memory has finished, whichever `mem_alloc` it is from. It no longer says
+  that all functions of `Deviceptr` run synchronously, since CUDA can return from
+  a memset or a copy before the device is done (#88).
+
 - The interface says how several threads or domains can use one `Stream.t`, and
   what they may do while one of them is in `Stream.destroy`: free the stream's
   memory, or destroy the stream too (#44).
