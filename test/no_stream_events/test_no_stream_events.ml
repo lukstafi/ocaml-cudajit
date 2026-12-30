@@ -33,9 +33,19 @@ let test name f =
   Printf.printf "%s: %!" name;
   match f () with () -> print_endline "PASS" | exception exn -> fail (Printexc.to_string exn)
 
-let unreleased () =
-  let _, unreleased, _ = Stream.total_unreleased_unfinished_delimited_events Stream.no_stream in
-  unreleased
+let address context = Sexplib0.Sexp.to_string (Context.sexp_of_t context)
+
+(* Empties the context stack, and returns what it held. *)
+let rec unwind () =
+  match Context.pop_current () with
+  | context ->
+      let popped = address context in
+      popped :: unwind ()
+  | exception Cuda_error _ -> []
+
+let kept () =
+  let total, _, _ = Stream.total_unreleased_unfinished_delimited_events Stream.no_stream in
+  total
 
 (* Repeats [step] until [condition] holds, for far longer than the work takes. *)
 let rec wait_until ?(deadline = Sys.time () +. 20.) what condition step =
@@ -80,7 +90,7 @@ let () =
           expect "a stream did not wait for the event" (not (Stream.is_ready waiting));
           Context.synchronize ();
           expect "not released by its own context" (Delimited_event.is_released event);
-          expect "no_stream keeps the event" (unreleased () = 0);
+          expect "no_stream keeps the event" (kept () = 0);
           Stream.destroy waiting))
     (("Stream.is_ready", fun () -> ignore (Stream.is_ready Stream.no_stream)) :: synchronizations);
   List.iter
@@ -91,7 +101,7 @@ let () =
           in_context elsewhere (fun () ->
               wait_until "released" (fun () -> Delimited_event.is_released event) synchronize);
           expect "released before its work was finished" (Stream.is_ready Stream.no_stream);
-          expect "no_stream keeps the event" (unreleased () = 0)))
+          expect "no_stream keeps the event" (kept () = 0)))
     synchronizations;
   List.iter
     (fun (name, synchronize) ->
@@ -114,6 +124,24 @@ let () =
               Context.synchronize ();
               expect "not released by the next synchronization" (Delimited_event.is_released event)))
         [ ("the same context", here); ("another context", elsewhere) ])
+    synchronizations;
+  List.iter
+    (fun (name, synchronize) ->
+      List.iter
+        (fun (what, left) ->
+          test (Printf.sprintf "%s with a hook that leaves %s current" name what) (fun () ->
+              let event = Delimited_event.record Stream.no_stream in
+              let hook ~message ~status:_ =
+                if message = "cu_ctx_synchronize" || message = "cu_stream_synchronize" then (
+                  ignore (unwind ());
+                  List.iter Context.push_current left)
+              in
+              with_hook hook synchronize;
+              expect "not released" (Delimited_event.is_released event);
+              let stack = unwind () in
+              Context.push_current here;
+              expect "the context stack changed" (stack = List.map address left)))
+        [ ("another context", [ elsewhere ]); ("no context", []) ])
     synchronizations;
   test "a raising hook of the query" (fun () ->
       let events = List.init 2 (fun _ -> Delimited_event.record Stream.no_stream) in
@@ -139,7 +167,7 @@ let () =
       with_hook count_destroyed (fun () ->
           collect ();
           expect "an unreleased event lost its context" (!destroyed = 0);
-          wait_until "released" (fun () -> unreleased () = 0) Context.synchronize;
+          wait_until "released" (fun () -> kept () = 0) Context.synchronize;
           collect ();
           expect "the event keeps the context" (!destroyed = 1)));
   test "a hook of the query that releases the event" (fun () ->

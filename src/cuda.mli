@@ -997,7 +997,12 @@ module Stream : sig
 
       A delimited event on it belongs to the context it was recorded in. Synchronizing that context
       releases it. Synchronizing another one releases it only if a query finds its work finished, so
-      an event does not stay for good in a context that is no longer used. *)
+      an event does not stay for good in a context that is no longer used.
+
+      Do not synchronize [no_stream], or use its delimited events, in several threads or domains at
+      once, not even in different contexts: one could use an event that another is destroying. Do
+      not record an event on it from {!cuda_call_hook} during {!Context.create} either: the event
+      does not retain the new context. This is not checked, and can crash the process. *)
 
   val launch_kernel :
     Module.func ->
