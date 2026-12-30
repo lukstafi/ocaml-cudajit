@@ -380,10 +380,6 @@ module Functions (F : Ctypes.FOREIGN) = struct
   let cu_ctx_push_current_of =
     F.foreign "cudajit_cuCtxPushCurrent_of" F.(ptr uint64_t @-> returning E.cu_result)
 
-  let cu_stream_get_ctx_of =
-    F.foreign "cudajit_cuStreamGetCtx_of"
-      F.(cu_stream @-> ptr uint64_t @-> ptr uint64_t @-> returning E.cu_result)
-
   let cu_stream_synchronize_of =
     F.foreign "cudajit_cuStreamSynchronize_of"
       F.(cu_stream @-> ptr uint64_t @-> returning E.cu_result)

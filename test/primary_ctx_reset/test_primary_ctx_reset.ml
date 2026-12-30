@@ -897,6 +897,44 @@ let destroy_stream_in_get_context =
       let stream = Stream.create () in
       (stream, fun () -> ignore (Stream.get_context stream)))
 
+(* With an event to release, the synchronization goes on after its driver call. The destruction by a
+   finalizer's hook releases the event too. *)
+let destroy_stream_in_synchronize () =
+  let ctx = use_primary () in
+  let refused = ref 0 and made = ref 0 in
+  at_each_allocation (fun n ->
+      let stream = Stream.create () in
+      let event = Delimited_event.record stream in
+      let events = ref 0 and streams = ref 0 and errors = ref 0 in
+      (* It must not allocate: the destruction would run in the middle of it. *)
+      let hook ~message ~status =
+        if not (is_success status) then incr errors;
+        if message = "cu_event_destroy" then incr events
+        else if message = "cu_stream_destroy" then incr streams
+      in
+      let action () = Stream.destroy stream in
+      let reached =
+        with_hook hook (fun () ->
+            let reached =
+              match at_allocation n action (fun () -> Stream.synchronize stream) with
+              | reached, () ->
+                  if reached then incr made;
+                  reached
+              | exception Use_after_free _ ->
+                  incr refused;
+                  true
+            in
+            Stream.destroy stream;
+            reached)
+      in
+      expect "the driver refused a call" (!errors = 0);
+      expect "the event was not destroyed once" (!events = 1);
+      expect "the stream was not destroyed once" (!streams = 1);
+      expect "the event is not released" (Delimited_event.is_released event);
+      reached);
+  expect "never both before and after the driver call" (!refused > 0 && !made > 0);
+  ignore (Sys.opaque_identity ctx)
+
 let destroy_graph_in_instantiate =
   destroy_in_call ~message:"cu_graph_instantiate_with_flags" ~func:"Graph.instantiate" ~arg:"graph"
     ~destroy:Graph.destroy (fun () ->
@@ -1169,8 +1207,7 @@ let created_context () =
             let stream = Stream.create () in
             ignore (Delimited_event.record stream);
             stream),
-        [ "cu_stream_synchronize"; "cu_stream_get_ctx" ]
-        @ in_context "cu_event_destroy" @ [ "cu_stream_destroy" ] );
+        [ "cu_stream_synchronize" ] @ in_context "cu_event_destroy" @ [ "cu_stream_destroy" ] );
     ]
   in
   let released = watched_launch Stream.no_stream in
@@ -1244,7 +1281,8 @@ let cases =
     ("reset in a recording hook that returns", reset_while_recording);
     ( "reset in the synchronization hook of Stream.destroy",
       reset_in_destroy "cu_stream_synchronize" [ "cu_mem_free" ] );
-    ("reset in the context hook of Stream.destroy", reset_in_destroy "cu_stream_get_ctx" []);
+    ( "reset in the context hook of Stream.destroy",
+      reset_in_destroy "cu_ctx_push_current" [ "cu_ctx_pop_current"; "cu_event_destroy" ] );
     ("reset in a reset", reset_in_reset);
     ("reset after a launch", reset_after_launch);
     ("reset in Stream.destroy", clean_up_interrupted stream_with_event);
@@ -1260,6 +1298,7 @@ let cases =
     ("Stream.destroy in Stream.attach_mem", destroy_stream_in_attach_mem);
     ("Stream.destroy in Stream.memset_d8", destroy_stream_in_memset);
     ("Stream.destroy in Stream.get_context", destroy_stream_in_get_context);
+    ("Stream.destroy in Stream.synchronize", destroy_stream_in_synchronize);
     ("Graph.destroy in Graph.instantiate", destroy_graph_in_instantiate);
     ("Graph.exec_destroy in Graph.launch", destroy_exec_in_graph_launch);
     ("Stream.destroy in Graph.launch", destroy_stream_in_graph_launch);

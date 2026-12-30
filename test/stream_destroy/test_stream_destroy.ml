@@ -57,7 +57,7 @@ let test_nested_release () =
   let exception Nested in
   let hook ~message ~status =
     match message with
-    | "cu_stream_get_ctx" -> Delimited_event.synchronize event
+    | "cu_stream_synchronize" -> Delimited_event.synchronize event
     | "cu_event_destroy" ->
         incr releases;
         published := is_success status && Delimited_event.is_released event;
@@ -116,7 +116,6 @@ let () =
   test_hook "cu_mem_free";
   test_hook "cu_stream_synchronize";
   test_hook ~cuda_error:true "cu_stream_synchronize";
-  test_hook "cu_stream_get_ctx";
   test_hook "cu_ctx_push_current";
   test_hook "cu_event_destroy";
   test_hook "cu_ctx_pop_current";

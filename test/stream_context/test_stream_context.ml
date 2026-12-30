@@ -13,13 +13,7 @@ let rec unwind () =
   | exception Cuda_error _ -> []
 
 let release_calls =
-  [
-    "cu_stream_get_ctx";
-    "cu_ctx_push_current";
-    "cu_event_destroy";
-    "cu_event_destroy";
-    "cu_ctx_pop_current";
-  ]
+  [ "cu_ctx_push_current"; "cu_event_destroy"; "cu_event_destroy"; "cu_ctx_pop_current" ]
 
 let failed = ref false
 
@@ -152,7 +146,7 @@ let () =
       let stream, _ = stream_with_events context in
       record_at message ~context stream (fun () -> Stream.synchronize stream);
       Stream.destroy stream)
-    [ "cu_stream_synchronize"; "cu_stream_get_ctx" ];
+    [ "cu_stream_synchronize"; "cu_ctx_push_current" ];
   record_at "cu_ctx_synchronize" ~context Stream.no_stream Context.synchronize;
   ignore (Sys.opaque_identity [ context; below; caller ]);
   if !failed then exit 1

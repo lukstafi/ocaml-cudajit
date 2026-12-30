@@ -48,13 +48,6 @@ if drained then
                     clean_up "cu_mem_free" (Cuda.cu_mem_free_of ptr origin)'''
 
 [[mutant]]
-name = "Stop at an exception from the context lookup"
-red = "cu_stream_get_ctx hook: incomplete event release"
-file = "src/cuda.ml"
-old = 'report "cu_stream_get_ctx" status;'
-new = 'Option.iter (check "cu_stream_get_ctx") status;'
-
-[[mutant]]
 name = "Stop at an exception from an event's release"
 red = "cu_event_destroy hook: incomplete event release"
 file = "src/cuda.ml"
