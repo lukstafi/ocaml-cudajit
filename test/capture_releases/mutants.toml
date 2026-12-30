@@ -1,0 +1,168 @@
+# Deliberate breakages of src/cuda.ml that test_capture_releases must catch, each with the case that
+# must fail (`red`). From the root of the repository, on a machine with a CUDA GPU:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red ': FAIL, ' \
+#     --mutants test/capture_releases/mutants.toml -- \
+#     dune exec test/capture_releases/test_capture_releases.exe
+#
+# The head of ../refused_free/mutants.toml says where the tool comes from, what its exit statuses
+# mean, and what to do when an edit no longer applies.
+
+[[mutant]]
+name = "Nothing waits"
+red = "GLOBAL, module and memory"
+file = "src/cuda.ml"
+old = 'if Atomic.get open_captures = 0 || exempt value then'
+new = 'if true || exempt value then'
+
+[[mutant]]
+name = "What waits is never released"
+red = "GLOBAL, module and memory"
+file = "src/cuda.ml"
+old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;'
+new = 'else ignore (finalize ~exempt ~keep cleanup : _ -> unit);'
+
+[[mutant]]
+name = "The wait ends with the next collection"
+red = "GLOBAL, module and memory"
+edits = [
+  { file = "src/cuda.ml", old = 'let rec finalize ?', new = 'let finalize ?' },
+  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else Stdlib.Gc.finalise (quietly cleanup) value;' },
+]
+
+[[mutant]]
+name = "A value that waits does not retain its context"
+red = "the context of a module outlives it"
+edits = [
+  { file = "src/cuda.ml", old = 'let rec finalize ?', new = 'let finalize ?' },
+  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = '''
+else
+    let rec later value =
+      if Atomic.get open_captures = 0 || exempt value then quietly cleanup value
+      else Stdlib.Gc.finalise later value
+    in
+    Stdlib.Gc.finalise later value;''' },
+]
+
+[[mutant]]
+name = "The end of a capture runs a queue of releases"
+red = "memory saved by a finalizer is captured"
+edits = [
+  { file = "src/cuda.ml", old = 'let rec finalize ?', new = '''
+let queue = ref []
+let finalize ?''' },
+  { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else queue := (fun () -> quietly cleanup value; ignore (Sys.opaque_identity keep)) :: !queue;' },
+  { file = "src/cuda.ml", old = 'then Atomic.decr open_captures', new = '''
+then (
+      Atomic.decr open_captures;
+      if Atomic.get open_captures = 0 then (
+        let releases = !queue in
+        queue := [];
+        List.iter (fun release -> release ()) releases))''' },
+]
+
+# No finalizer is running on the new domain, so OCaml can run one there in the middle of the release.
+[[mutant]]
+name = "Releases run outside of the finalizer"
+red = "release overlapped by a collection"
+file = "src/cuda.ml"
+old = 'exempt value then quietly cleanup value'
+new = 'exempt value then Domain.join (Domain.spawn (fun () -> quietly cleanup value))'
+
+[[mutant]]
+name = "A stream that waits is no longer exempt"
+red = "a stream saved by a finalizer begins a capture"
+file = "src/cuda.ml"
+old = '(finalize ~exempt ~keep cleanup)'
+new = '(finalize ~keep cleanup)'
+
+[[mutant]]
+name = "The end of one capture ends all"
+red = "last of two captures"
+file = "src/cuda.ml"
+old = 'then Atomic.decr open_captures'
+new = 'then Atomic.set open_captures 0'
+
+[[mutant]]
+name = "A dropped capturing stream waits for itself"
+red = "a stream saved by a finalizer begins a capture"
+file = "src/cuda.ml"
+old = 'let exempt stream = Atomic.get stream.captures > 0 in'
+new = 'let exempt _ = false in'
+
+[[mutant]]
+name = "A stream's destruction does not end its capture"
+red = "capturing stream destroyed"
+file = "src/cuda.ml"
+old = '''
+discount_captures stream;
+          clean_up'''
+new = 'clean_up'
+
+[[mutant]]
+name = "A reset does not end the captures of its streams"
+red = "primary context reset"
+file = "src/cuda.ml"
+old = '''
+discount_captures stream;
+              release stream'''
+new = 'release stream'
+
+[[mutant]]
+name = "An invalidated capture stays open"
+red = "invalidated capture"
+file = "src/cuda.ml"
+old = 'CUDA_SUCCESS | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED |'
+new = 'CUDA_SUCCESS |'
+
+[[mutant]]
+name = "An unjoined capture stays open"
+red = "unjoined capture"
+file = "src/cuda.ml"
+old = 'CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | CUDA_ERROR_STREAM_CAPTURE_UNJOINED'
+new = 'CUDA_ERROR_STREAM_CAPTURE_INVALIDATED'
+
+[[mutant]]
+name = "A capture ended on the wrong thread stays open"
+red = "end refused on the wrong thread"
+file = "src/cuda.ml"
+old = '''
+| CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
+        discount'''
+new = '''
+->
+        discount'''
+
+[[mutant]]
+name = "Every refused end ends a capture"
+red = "begin overlapped by a refused end"
+file = "src/cuda.ml"
+old = "| _ -> (* The stream has no capture, or joined another stream's. *) ()"
+new = '| _ -> discount_capture stream'
+
+[[mutant]]
+name = "The end and the stream's destruction both take the capture off"
+red = "end overlapped by the stream's destruction"
+file = "src/cuda.ml"
+old = '''
+->
+        discount_capture stream'''
+new = '''
+->
+        Atomic.decr stream.captures;
+        Atomic.decr open_captures'''
+
+[[mutant]]
+name = "A refused begin leaves a capture counted"
+red = "begin refused"
+file = "src/cuda.ml"
+old = 'if not !began then discount_capture stream'
+new = 'ignore !began'
+
+[[mutant]]
+name = "Contexts wait"
+red = "contexts do not wait"
+edits = [
+  { file = "src/cuda.ml", old = '(quietly (fun () ->', new = '((fun release () -> if Atomic.get open_captures = 0 then quietly release ()) (fun () ->' },
+  { file = "src/cuda.ml", old = '(quietly release) ctx;', new = '(fun () -> if Atomic.get open_captures = 0 then quietly release ()) ctx;' },
+]

@@ -19,30 +19,47 @@
 name = "Default-stream finalizer lets the hook's exception escape"
 red = "Stream.mem_free on the default stream finalizer retry: finalizer raised"
 edits = [
-  { file = "src/cuda.ml", old = 'let report message = Option.iter (finalize (check message)) in', new = '''
+  { file = "src/cuda.ml", old = 'let report message = Option.iter (quietly (check message)) in', new = '''
 let report message =
     Option.iter (fun status -> try check message status with Cuda_error _ -> ())
   in''' },
-  { file = "src/cuda.ml", old = 'finalize free_dropped allocation;', new = '(try free_dropped allocation with Cuda_error _ -> ());' },
+  { file = "src/cuda.ml", old = '(finalize ~keep:keep_ctx_alive free_dropped)', new = '''
+(fun allocation ->
+          (try free_dropped allocation with Cuda_error _ -> ());
+          keep_alive keep_ctx_alive)''' },
 ]
 
 [[mutant]]
 name = "Deviceptr finalizer lets Cuda_error escape"
-red = "Deviceptr.mem_free finalizer refusal: finalizer raised"
+red = "Deviceptr.mem_free finalizer wait: finalizer raised"
 file = "src/cuda.ml"
-old = 'finalize mem_free result;'
-new = '(try mem_free result with Cuda_error _ as exn -> raise exn | _ -> ());'
+old = '(finalize ~keep:keep_ctx_alive mem_free)'
+new = '''
+(let rec release allocation =
+           if Atomic.get open_captures = 0 then
+             try mem_free allocation with Cuda_error _ as exn -> raise exn | _ -> ()
+           else Gc.finalise release allocation;
+           keep_alive keep_ctx_alive
+         in
+         release)'''
 
 [[mutant]]
 name = "Default-stream finalizer lets Cuda_error escape"
-red = "Stream.mem_free on the default stream finalizer refusal: finalizer raised"
+red = "Stream.mem_free on the default stream finalizer wait: finalizer raised"
 edits = [
-  { file = "src/cuda.ml", old = 'let report message = Option.iter (finalize (check message)) in', new = '''
+  { file = "src/cuda.ml", old = 'let report message = Option.iter (quietly (check message)) in', new = '''
 let report message =
     Option.iter (fun status ->
         try check message status with Cuda_error _ as exn -> raise exn | _ -> ())
   in''' },
-  { file = "src/cuda.ml", old = 'finalize free_dropped allocation;', new = '(try free_dropped allocation with Cuda_error _ as exn -> raise exn | _ -> ());' },
+  { file = "src/cuda.ml", old = '(finalize ~keep:keep_ctx_alive free_dropped)', new = '''
+(let rec release allocation =
+           if Atomic.get open_captures = 0 then
+             try free_dropped allocation with Cuda_error _ as exn -> raise exn | _ -> ()
+           else Gc.finalise release allocation;
+           keep_alive keep_ctx_alive
+         in
+         release)''' },
 ]
 
 [[mutant]]

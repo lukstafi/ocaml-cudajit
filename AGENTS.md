@@ -42,6 +42,7 @@ The project uses Dune with specific considerations for CUDA:
 ## Key Design Patterns
 
 - **Resource Management**: Automatic cleanup of CUDA resources using OCaml finalizers
+- **Graph captures**: The driver refuses most releases during a capture, so a finalizer releases through `finalize` in `src/cuda.ml`, which leaves the value to a later collection until the last open capture has ended. Every way out of a capture must take it off the count, `open_captures`. A new finalized type goes on the list of `test/capture_releases/`
 - **Type Safety**: Extensive use of phantom types and modules to prevent misuse
 - **Error Handling**: CUDA error codes converted to OCaml exceptions with descriptive messages
 - **Memory Management**: Safe bigarray integration for host-device memory transfers

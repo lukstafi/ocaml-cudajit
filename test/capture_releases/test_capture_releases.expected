@@ -1,0 +1,55 @@
+GLOBAL, module and memory: PASS
+GLOBAL, collected on another thread: PASS
+GLOBAL, idle stream: PASS
+GLOBAL, event: PASS
+GLOBAL, graph: PASS
+GLOBAL, executable graph: PASS
+GLOBAL, pool memory of the capturing stream: PASS
+GLOBAL, pool memory of another stream: PASS
+GLOBAL, pool memory of the default stream: PASS
+THREAD_LOCAL, module and memory: PASS
+THREAD_LOCAL, collected on another thread: PASS
+THREAD_LOCAL, idle stream: PASS
+THREAD_LOCAL, event: PASS
+THREAD_LOCAL, graph: PASS
+THREAD_LOCAL, executable graph: PASS
+THREAD_LOCAL, pool memory of the capturing stream: PASS
+THREAD_LOCAL, pool memory of another stream: PASS
+THREAD_LOCAL, pool memory of the default stream: PASS
+RELAXED, module and memory: PASS
+RELAXED, collected on another thread: PASS
+RELAXED, idle stream: PASS
+RELAXED, event: PASS
+RELAXED, graph: PASS
+RELAXED, executable graph: PASS
+RELAXED, pool memory of the capturing stream: PASS
+RELAXED, pool memory of another stream: PASS
+RELAXED, pool memory of the default stream: PASS
+last of two captures: PASS
+end refused on the wrong thread: PASS
+second begin and second end refused: PASS
+begin and end refused on a joined stream: PASS
+unjoined capture: PASS
+begin overlapped by a begin and an end: PASS
+begin overlapped by a refused end: PASS
+end overlapped by a begin: PASS
+end overlapped by the stream's destruction: PASS
+contexts do not wait: PASS
+the context of a module outlives it: PASS
+the context of memory outlives it: PASS
+the context of pool memory of the default stream outlives it: PASS
+the context of a stream outlives it: PASS
+the context of an event outlives it: PASS
+begin refused: PASS
+hook raised after the begin and after the end: PASS
+a release's hook begins a capture: PASS
+end overlapped by a begin on another stream: PASS
+release overlapped by a collection: PASS
+memory saved by a finalizer is captured: PASS
+a stream saved by a finalizer begins a capture: PASS
+invalidated capture: PASS
+capturing stream destroyed: PASS
+capturing stream collected: PASS
+only capture's stream collected: PASS
+primary context reset: PASS
+exit during a capture: PASS

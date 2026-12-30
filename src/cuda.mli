@@ -5,6 +5,9 @@
     delivered during finalization can be lost. Where an explicit cleanup function is available, call
     it directly to learn of failures.
 
+    While a graph capture is open, on any thread and in any mode, finalizers release only contexts
+    and capturing streams: see {!Graph.begin_capture}.
+
     Do not let an exception from outside interrupt a call of this library. A finalizer of the
     program can raise one at any allocation, and so can a signal handler: that of [Sys.catch_break]
     for Ctrl-C, or one that implements a timeout. It can come between a driver call and the note
@@ -1467,11 +1470,38 @@ module Graph : sig
       [GLOBAL]. Between [begin_capture] and {!end_capture}, operations enqueued on the stream (e.g.
       {!Stream.launch_kernel}) are recorded as graph nodes, not run. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1gaac495e0527d1dd6437f95ee482f61865}
-       cuStreamBeginCapture}. *)
+       cuStreamBeginCapture}.
+
+      The driver refuses many releases during a capture, and most refusals invalidate it. So while a
+      capture is open, on any thread and in any mode, finalizers release only:
+      - Contexts, which the driver allows.
+      - Capturing streams, since nobody else can end the capture of an unreachable one. The
+        destruction ends it, and other captures stay valid.
+
+      Any other garbage is left to a later garbage collection, and released when its finalizer runs
+      while no capture is open. Which collection that is, is not specified: the end of a capture
+      releases nothing itself, and the next collection can be a minor one, which need not find the
+      garbage.
+
+      A capture is ended by {!end_capture}, also when that raises, by {!Stream.destroy} of the
+      capturing stream, or by {!Device.primary_ctx_reset}.
+
+      Waiting for the end of a capture covers none of the following:
+      - Captures started by other code, not through this function.
+      - A finalizer's release that has already started when a capture begins: on another thread, or
+        because {!cuda_call_hook} begins the capture when it hears of a call of that release.
+      - Explicit releases, such as {!Deviceptr.mem_free}, and those that a constructor makes after
+        {!cuda_call_hook} raised. They reach the driver during a capture too, and it can refuse
+        them.
+      - Memory that {!Stream.mem_alloc} allocated on the capturing stream during the capture. It
+        belongs to the graph, which allocates it at each launch, and the finalizer's free comes too
+        late to be a part of the graph. Free it by {!Stream.mem_free}, during the capture or after a
+        launch. *)
 
   val end_capture : Stream.t -> t
   (** Ends the capture begun by {!begin_capture} and returns the captured graph. Raises [Cuda_error]
-      if the capture was invalidated. The graph value is finalized using
+      if the capture was invalidated, which ends it too. So does a call from another thread than the
+      one that began the capture, unless that is [RELAXED]. The graph value is finalized using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html#group__cuda__graph_1ga718cfd9681f078693d4be2426fd689c8}
        cuGraphDestroy}; it can also be released eagerly with {!destroy}. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html#group__cuda__stream_1ga03dab8b2ba76b00718955177a929970c}

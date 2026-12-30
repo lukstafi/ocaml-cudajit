@@ -2,6 +2,14 @@
 
 ### Fixed
 
+- While a graph capture is open, finalizers no longer release what the driver
+  refuses to release then. They leave it to a later garbage collection, when no
+  capture is open. The refusal leaked the resource, and mostly made
+  `Graph.end_capture` fail with `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`. This
+  covers captures begun by `Graph.begin_capture`, on any thread and in any mode.
+  Explicit releases are unchanged. Memory from `Stream.mem_alloc` that belongs to the graph must be
+  freed explicitly: the interface says when (#81).
+
 - The host copies `memcpy_H_to_D` and `memcpy_D_to_H` of `Deviceptr` and `Stream`
   keep the bigarray alive until the driver call has returned. On its last use, a
   garbage collection before the call could free the host memory, and a copy to
