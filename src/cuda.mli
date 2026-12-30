@@ -473,7 +473,11 @@ module Deviceptr : sig
   type t
   (** A pointer to a memory location on a device. See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1ga183f7b0d8ad008ea2a5fd552537ace4e}
-       CUdeviceptr}. *)
+       CUdeviceptr}.
+
+      An operation on a pointer keeps it alive until its driver call has returned, also when the
+      program does not use the pointer again, so a finalizer cannot free the memory before that. The
+      work of an asynchronous operation can still be pending then: see {!Stream.mem_alloc}. *)
 
   type region = { base : t; offset_bytes : int }
   (** A non-owning borrow of a sub-region of a device allocation. The [base] [Deviceptr.t] retains

@@ -2,6 +2,11 @@
 
 ### Fixed
 
+- A memset, a copy or `Stream.attach_mem` on the last use of a `Deviceptr` keeps
+  it alive until the driver call has returned. A garbage collection during the
+  call could free the memory first, and the driver then used an address that was
+  free or belonged to another allocation (#74).
+
 - Synchronizing `Stream.no_stream`, or `Context.synchronize`, no longer releases
   a `Delimited_event` recorded on `no_stream` in another context while its work
   is pending. `Delimited_event.wait` on it then did nothing, so work could start

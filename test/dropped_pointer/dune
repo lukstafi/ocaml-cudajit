@@ -1,0 +1,6 @@
+(test
+ (name test_dropped_pointer)
+ (libraries cudajit.cuda cudajit.nvrtc sexplib0)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))
