@@ -7,9 +7,10 @@ NVIDIA renames anchors, and a link to one that is gone opens at the top of a pag
 hundreds of entries. odoc checks no external link, so nothing else notices.
 
 What it reads: every mention of docs.nvidia.com in the files, by default src/*.mli.
-Each must be the target of an odoc link, {{:URL} text} or {:URL}. Any other form is
-an error, so that no link goes unchecked. Links to other hosts, and mentions in other
-files, are not read. Nor is the text of a link compared with the entry it lands on.
+Each must be the target of an odoc link, {{:URL} text} or {:URL}, and the URL must
+start with https://docs.nvidia.com/. Any other form is an error, so that no link goes
+unchecked. Links to other hosts, and mentions in other files, are not read. Nor is the
+text of a link compared with the entry it lands on.
 
 Errors (exit 1): an anchor that is the id of no element of its page, a page that is
 gone (404 or 410), and a link to a driver API page without an anchor.
@@ -61,9 +62,9 @@ def main(files):
             links += 1
             where = path, text.count("\n", 0, m.start()) + 1
             page, anchor = urllib.parse.urldefrag(m[2])
-            if not (m[1] and m[3] and "://" in page):
+            if not (m[1] and m[3] and page.startswith("https://docs.nvidia.com/")):
                 errors += 1
-                report("error", where, f"not an odoc link, so not checked: {m[2]}")
+                report("error", where, f"not an odoc link to the site: {m[2]}")
                 continue
             if not anchor and "/cuda_driver_api/" in page:
                 errors += 1
