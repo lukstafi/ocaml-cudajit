@@ -7,7 +7,7 @@
   current context's default stream: if that was another one, the memory could be
   reused while its own context still wrote to it. `cuda_call_hook` hears of the
   push and the pop of the context too. If `Device.primary_ctx_reset` has destroyed
-  the context, the memory is freed by `cuMemFree` (#92).
+  the context, memory from `Stream.mem_alloc` is freed by `cuMemFree` (#92).
 
 - While a graph capture is open, finalizers no longer release what the driver
   refuses to release then. They leave it to a later garbage collection, when no

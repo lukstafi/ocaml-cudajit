@@ -66,10 +66,11 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     of a stream, and freeing memory on {!Stream.no_stream}, explicitly or by the binding, each need
     a particular context. They push it, release and pop it before the hook hears of these calls, in
     that order, with the caller's context current again. An exception from one of these reports does
-    not stop the others. If {!Device.primary_ctx_reset} has destroyed that context, the memory is
-    freed by [cuMemFree] instead, and the hook hears only of that. Except when freeing memory, the
-    finalizer of an unrelated value can still run between the calls. If its hook leaves another
-    context current, the release or the pop applies to that one. *)
+    not stop the others. If {!Device.primary_ctx_reset} has destroyed that context, memory from
+    {!Stream.mem_alloc} is freed by [cuMemFree] instead, and the hook hears only of that. Memory
+    from {!Deviceptr.mem_alloc} is gone then, so there is no call to hear of. Except when freeing
+    memory, the finalizer of an unrelated value can still run between the calls. If its hook leaves
+    another context current, the release or the pop applies to that one. *)
 
 val init : ?flags:int -> unit -> unit
 (** Must be called before any other function. Currently [flags] is unused. See

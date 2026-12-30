@@ -27,3 +27,10 @@ red = "Memory of no_stream: the free changes the current context"
 file = "cuda_ffi/cudajit_origin.h"
 old = 'statuses[2] = cuCtxPopCurrent(&popped);'
 new = 'statuses[2] = CUDA_SUCCESS;'
+
+[[mutant]]
+name = "An explicit free does nothing"
+red = "Memory of no_stream: the memory is not freed"
+file = "src/cuda.ml"
+old = 'if stream == no_stream then free_on_no_stream allocation'
+new = 'if stream == no_stream then ()'

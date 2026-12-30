@@ -147,7 +147,15 @@ let () =
         let current () = Sexplib0.Sexp.to_string (Context.sexp_of_t (Context.get_current ())) in
         let before = current () in
         let ptr = in_context ctx (fun () -> alloc ~size_in_bytes) in
+        let accepted = ref 0 in
+        cuda_call_hook :=
+          Some
+            (fun ~message ~status ->
+              if message = "cu_mem_free_async" && is_success status then incr accepted);
         Stream.mem_free Stream.no_stream ptr;
+        cuda_call_hook := None;
+        if !accepted <> 1 || not (Deviceptr.is_freed ptr) then
+          failwith (name ^ ": the memory is not freed");
         if current () <> before then failwith (name ^ ": the free changes the current context"));
     let rec free_and_reuse ~first ~second n =
       Context.synchronize ();
