@@ -66,7 +66,7 @@ def main(files):
                 errors += 1
                 report("error", where, f"not an odoc link to the site: {m[2]}")
                 continue
-            if not anchor and "/cuda_driver_api/" in page:
+            if not anchor and "/cuda-driver-api/" in page:
                 errors += 1
                 report("error", where, f"no anchor, so it opens at the top: {page}")
             pages[page].append((where, urllib.parse.unquote(anchor)))
