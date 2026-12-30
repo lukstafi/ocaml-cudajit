@@ -3290,8 +3290,8 @@ module Event = struct
       default
       [ blocking_sync; disable_timing; interprocess ]
 
-  (* [own] makes somebody responsible for destroying the event. The event is destroyed here if [own]
-     raises. *)
+  (* [own] makes somebody responsible for destroying the event, whose handle its first argument
+     points to. The event is destroyed here if [own] raises. *)
   let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false) own =
     let open Ctypes in
     let event = allocate_n cu_event ~count:1 in
@@ -3304,22 +3304,32 @@ module Event = struct
     in
     own_created "cu_event_create" status
       ~release:(fun () -> destroy_event origin !@event)
-      (fun () -> own !@event origin (find_context lookup))
+      (fun () -> own event origin (find_context lookup))
 
   let create ?blocking_sync ?enable_timing ?interprocess () =
     create_event ?blocking_sync ?enable_timing ?interprocess (fun event origin keep_ctx_alive ->
-        (* The closure is a GC root until [event] is finalized, so the owning context cannot be
-           destroyed while the event is alive. *)
-        Gc.finalise (finalize ~keep:keep_ctx_alive (destroy_event origin)) event;
-        event)
+        (* Two OCaml values for one handle, and [finalise_last]: see [Module.load_data_ex]. *)
+        let result = Ctypes.( !@ ) event and handle = Ctypes.( !@ ) event in
+        Gc.finalise_last
+          (fun () -> finalize ~keep:keep_ctx_alive (destroy_event origin) handle)
+          result;
+        result)
+
+  (* Each operation below keeps its events alive until the driver call has returned, also on the
+     caller's last use. The call lets other threads run, and one minor collection is enough to
+     finalize an event that was made since the previous one. *)
 
   let elapsed_time ~start ~end_ =
     let open Ctypes in
     let result = allocate float 0.0 in
     check "cu_event_elapsed_time" @@ Cuda.cu_event_elapsed_time result start end_;
+    keep_alive (start, end_);
     !@result
 
-  let query = query_event
+  let query event =
+    let finished = query_event event in
+    keep_alive event;
+    finished
 
   let uint_of_cu_event_record_flags ~external_ =
     let open Cuda_ffi.Types_generated in
@@ -3330,9 +3340,12 @@ module Event = struct
     let flags = uint_of_cu_event_record_flags ~external_ in
     check "cu_event_record_with_flags"
     @@ with_live_stream ~func:"Event.record" stream (fun handle ->
-        Cuda.cu_event_record_with_flags event handle flags)
+        Cuda.cu_event_record_with_flags event handle flags);
+    keep_alive event
 
-  let synchronize event = check "cu_event_synchronize" @@ Cuda.cu_event_synchronize event
+  let synchronize event =
+    check "cu_event_synchronize" @@ Cuda.cu_event_synchronize event;
+    keep_alive event
 
   let wait ?(external_ = false) stream event =
     let open Cuda_ffi.Types_generated in
@@ -3341,7 +3354,8 @@ module Event = struct
     in
     check "cu_stream_wait_event"
     @@ with_live_stream ~func:"Event.wait" stream (fun handle ->
-        Cuda.cu_stream_wait_event handle event flags)
+        Cuda.cu_stream_wait_event handle event flags);
+    keep_alive event
 end
 
 module Delimited_event = struct
@@ -3361,6 +3375,7 @@ module Delimited_event = struct
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
     Event.create_event ?blocking_sync ~enable_timing:false ?interprocess
       (fun event origin keep_ctx_alive ->
+        let event = Ctypes.( !@ ) event in
         let flags = Event.uint_of_cu_event_record_flags ~external_ in
         let recorded =
           with_live_stream ~func:"Event.record" stream (fun handle ->

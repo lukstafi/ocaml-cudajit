@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- The finalizer of an event from `Event.create` leaves the event alone while it is
+  reachable. If another finalizer had stored the event, it was destroyed all the
+  same, and the driver could get the destroyed event, which can crash the process.
+  The operations of `Event` also keep their events alive until the driver call has
+  returned (#100).
+
 - `Stream.synchronize` no longer crashes the process if a finalizer's
   `cuda_call_hook` destroys the stream while the call releases its delimited
   events. `Stream.synchronize` and `Stream.destroy` do not call `cuStreamGetCtx`

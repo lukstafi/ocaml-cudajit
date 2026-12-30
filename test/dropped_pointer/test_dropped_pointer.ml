@@ -1,8 +1,9 @@
-(* An operation on the last use of a device pointer keeps it alive until its driver call has
-   returned: a collection inside the operation does not free the memory. A failing case ends the
-   program, so run them one by one, giving the name, to see which ones fail.
+(* An operation on the last use of a device pointer or an event keeps it alive until its driver call
+   has returned: a collection inside the operation does not free the memory or destroy the event. A
+   failing case ends the program, so run them one by one, giving the name, to see which ones fail.
 
-   Also, a value that a finalizer has made reachable again keeps what it needs. *)
+   Also, a value that a finalizer has made reachable again keeps what it needs, or is marked as
+   released. *)
 open Cuda
 
 let source =
@@ -96,6 +97,37 @@ let test_refused_free name device ~message alloc free =
   test_stored_by_finalizer name ~release:"cu_ctx_destroy" ~during:during_foreign_capture
     ~free:(message, free) make
 
+(* A finalizer makes a delimited event reachable again, and the stream that owns it is finalized
+   with it. That destroys the event, which must then say so and not reach the driver again. *)
+let test_stored_delimited_event name =
+  let event_calls = ref [] in
+  let hook ~message ~status:_ =
+    if
+      List.mem message
+        [ "cu_event_query"; "cu_event_synchronize"; "cu_stream_wait_event"; "cu_event_destroy" ]
+    then event_calls := message :: !event_calls
+  in
+  let stored = ref None in
+  let[@inline never] make_and_drop () =
+    let event = Delimited_event.record (Stream.create ()) in
+    Gc.finalise (fun event -> stored := Some event) event
+  in
+  cuda_call_hook := Some hook;
+  make_and_drop ();
+  Gc.full_major ();
+  Gc.full_major ();
+  (match !stored with
+  | None -> failwith (name ^ ": the event's own finalizer did not run")
+  | Some event ->
+      if not (Delimited_event.is_released event) then failwith (name ^ ": not marked as released");
+      if not (Delimited_event.query event) then failwith (name ^ ": still pending");
+      Delimited_event.wait Stream.no_stream event;
+      Delimited_event.synchronize event);
+  cuda_call_hook := None;
+  if !event_calls <> [ "cu_event_destroy" ] then
+    failwith (name ^ ": the driver calls were [" ^ String.concat "; " (List.rev !event_calls) ^ "]");
+  Printf.printf "%s: PASS\n%!" name
+
 let free_async = "cu_mem_free_async"
 
 (* The one case to run, if given. *)
@@ -115,25 +147,26 @@ let () =
   let host =
     Bigarray.genarray_of_array1 (Bigarray.Array1.create Bigarray.char Bigarray.c_layout 16)
   in
-  let alloc () = Stream.mem_alloc stream ~size_in_bytes in
-  (* Runs [run] on the last use of the pointer from [make], and checks that the driver call
-     [operation] comes before [release], the one that ends the memory. *)
-  let last_use ?(refused = false) ?(make = alloc) ?(release = free_async) name operation run =
+  (* Runs [run] on the last use of the value from [make], and checks that the driver call
+     [operation] comes before [release], the one that ends the memory or the event. *)
+  let last_use_of ~make ~release ?(refused = false) name operation run =
     let returned = ref false and released = ref false in
-    (* Allocates nothing unless it fails: a collection here could finalize the pointer, which is
-       fine once the call has returned. *)
+    (* Allocates nothing unless it fails: a collection here could finalize the value, which is fine
+       once the call has returned. *)
     let hook ~message ~status:_ =
       if message = operation then returned := true
       else if message = release then
         if !returned then released := true
         else (
-          (* The operation must not reach the driver now: the address is dead. *)
+          (* The operation must not reach the driver now: the address or the event is dead. *)
           prerr_endline (name ^ ": FAIL, released before the call returned");
           exit 2)
     in
     let[@inline never] run () =
-      let ptr = make () in
-      Test_support.collecting_at_allocations (fun () -> run ptr)
+      let value = make () in
+      (* [make] can call the operation too. *)
+      returned := false;
+      Test_support.collecting_at_allocations (fun () -> run value)
     in
     if selected name then (
       cuda_call_hook := Some hook;
@@ -149,6 +182,11 @@ let () =
         failwith (name ^ ": unexpected outcome of the call");
       if not (!returned && !released) then failwith (name ^ ": a missing call");
       Printf.printf "%s: PASS\n%!" name)
+  in
+  let last_use ?refused =
+    last_use_of
+      ~make:(fun () -> Stream.mem_alloc stream ~size_in_bytes)
+      ~release:free_async ?refused
   in
   let zero8 = Unsigned.UChar.zero
   and zero16 = Unsigned.UShort.zero
@@ -208,11 +246,30 @@ let () =
   last_use "Deviceptr.memcpy_peer, source" "cu_memcpy_peer" (fun src ->
       Deviceptr.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx:ctx ~src ~src_ctx:ctx ());
   (* The module owns this memory, and nothing else holds it. *)
-  let last_use_of_global = last_use ~make:(fun () -> get_global ptx) ~release:"cu_module_unload" in
+  let last_use_of_global name =
+    last_use_of ~make:(fun () -> get_global ptx) ~release:"cu_module_unload" name
+  in
   last_use_of_global "Stream.memset_d8 of a global" "cu_memset_d8_async" (fun ptr ->
       Stream.memset_d8 ptr zero8 ~length:16 stream);
   last_use_of_global "Deviceptr.memset_d8 of a global" "cu_memset_d8" (fun ptr ->
       Deviceptr.memset_d8 ptr zero8 ~length:16);
+  let recorded_event () =
+    let event = Event.create ~enable_timing:true () in
+    Event.record event stream;
+    Stream.synchronize stream;
+    event
+  in
+  let other_event = recorded_event () in
+  let last_use_of_event name = last_use_of ~make:recorded_event ~release:"cu_event_destroy" name in
+  last_use_of_event "Event.query" "cu_event_query" (fun event -> ignore (Event.query event : bool));
+  last_use_of_event "Event.synchronize" "cu_event_synchronize" Event.synchronize;
+  last_use_of_event "Event.record" "cu_event_record_with_flags" (fun event ->
+      Event.record event stream);
+  last_use_of_event "Event.wait" "cu_stream_wait_event" (fun event -> Event.wait stream event);
+  last_use_of_event "Event.elapsed_time, start" "cu_event_elapsed_time" (fun start ->
+      ignore (Event.elapsed_time ~start ~end_:other_event : float));
+  last_use_of_event "Event.elapsed_time, end" "cu_event_elapsed_time" (fun end_ ->
+      ignore (Event.elapsed_time ~start:other_event ~end_ : float));
   let stored name test = if selected name then test name in
   let release = "cu_module_unload" in
   stored "Module.get_global, stored by a finalizer" (fun name ->
@@ -220,6 +277,9 @@ let () =
   stored "Module.get_function, stored by a finalizer" (fun name ->
       test_stored_by_finalizer name ~release (fun () ->
           Module.get_function (load ptx) ~name:"touch"));
+  stored "Event.create, stored by a finalizer" (fun name ->
+      test_stored_by_finalizer name ~release:"cu_event_destroy" (fun () -> Event.create ()));
+  stored "Delimited_event.record, stored by a finalizer" test_stored_delimited_event;
   stored "Deviceptr.mem_alloc, stored when its free is refused" (fun name ->
       test_refused_free name device ~message:"cu_mem_free" Deviceptr.mem_alloc Deviceptr.mem_free);
   stored "Stream.mem_alloc on no_stream, stored when its free is refused" (fun name ->
@@ -241,5 +301,5 @@ let () =
         Deviceptr.mem_free);
   (* The asynchronous copies used [host] and [kept]. The unloading of the kernel's module would look
      like that of a global's. *)
-  ignore (Sys.opaque_identity (host, kept, kernel));
+  ignore (Sys.opaque_identity (host, kept, kernel, other_event));
   Stream.destroy stream
