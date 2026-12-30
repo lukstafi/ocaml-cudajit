@@ -1357,17 +1357,35 @@ type lifetime = Remember : 'a -> lifetime
 type delimited_event = {
   event : cu_event;
   origin : origin;
-  mutable is_released : bool;
-  mutable owner : lifetime option;
+  state : unit Ctypes.ptr;
+      (* Whether the event is released, with the lock that makes one step of testing this and the
+         driver call: see [cudajit_event_state]. *)
+  owner : lifetime option Atomic.t;
       (* The stream the event was recorded on, until the event is released: that stream's finalizer
          destroys [event], which must not happen during a driver call on an event the user kept. And
-         the context, which [no_stream] does not retain: its last release would destroy [event]. *)
+         the context, which [no_stream] does not retain: its last release would destroy [event].
+         Atomic, so that whoever reads that there is none will also find the event released. *)
 }
 
-(* Whether the driver no longer has the event, which can also be due to a reset. *)
-let is_released (event : delimited_event) = event.is_released || is_ended event.origin
+let new_event_state () =
+  let size = Unsigned.Size_t.to_int (Cuda.event_state_size ()) in
+  let state = Ctypes.(to_voidp (allocate_n char ~count:size)) in
+  Cuda.init_event_state state;
+  state
 
-let sexp_of_delimited_event ({ event; origin = _; is_released = _; owner = _ } as delimited) =
+(* Every driver call on a delimited event goes through this. The event stays reachable until the
+   call returns, which uses the memory of [state] and the context that the event retains. *)
+let on_event (event : delimited_event) call =
+  let result = call event.event event.state event.origin in
+  ignore (Sys.opaque_identity event);
+  result
+
+(* Whether the driver no longer has the event, which can also be due to a reset. This is for
+   good. *)
+let is_released event =
+  on_event event (fun _ state origin -> Cuda.event_is_released state origin) <> 0
+
+let sexp_of_delimited_event ({ event; origin = _; state = _; owner = _ } as delimited) =
   Sexplib0.Sexp.List
     [
       Sexplib0.Sexp.List [ Sexplib0.Sexp.Atom "event"; sexp_of_cu_event event ];
@@ -1530,8 +1548,8 @@ let with_context origin call =
         ignore (Cuda.cu_ctx_pop_current popped : result);
         raise exn
 
-let query_event event =
-  match Cuda.cu_event_query event with
+(* The answer of a query of an event, from its status. *)
+let check_event_query = function
   | CUDA_SUCCESS ->
       check "cu_event_query" CUDA_SUCCESS;
       true
@@ -1542,24 +1560,12 @@ let query_event event =
       check "cu_event_query" error;
       false
 
-let mark_released event =
-  event.is_released <- true;
-  event.owner <- None
-
-(* Returns the status of the driver call, if the event needed one. The hook has yet to hear of it:
-   it can release this event reentrantly, and it can raise, so success is published first.
-
-   The event counts as released from before the driver call. The generated binding allocates the
-   status after it, and a finalizer's hook that releases the stream's events there would otherwise
-   pass the destroyed handle to the driver. *)
+(* Returns the status of the driver call, if the event needed one. The hook has yet to hear of
+   it. *)
 let destroy_unreleased event =
-  if event.is_released then None
-  else (
-    event.is_released <- true;
-    let status = Cuda.cu_event_destroy_of event.event event.origin in
-    if is_success status || is_skipped status then mark_released event
-    else event.is_released <- false;
-    unless_ended status)
+  let status = on_event event Cuda.cu_event_destroy_unreleased in
+  if is_success status || is_skipped status then Atomic.set event.owner None;
+  unless_ended status
 
 let release_event event = Option.iter (check "cu_event_destroy") (destroy_unreleased event)
 
@@ -1606,13 +1612,16 @@ let release_lifetimes ~completed stream =
       serial >= completed.before || not (Nativeint.equal context (context_address launched_in)))
     stream.args_lifetimes
 
-(* No driver call: a reset has destroyed the events whose origins have ended. An event that still
-   has its owner stays, even if it counts as released: the driver can yet refuse to destroy it. *)
+(* No driver call. Only an event without an owner leaves the list, so that a value which the user
+   keeps does not retain the stream. Its release can have missed that, by an exception right after
+   the driver call, and a reset does not see to it. *)
 let forget_released stream =
   List.iter
-    (fun (event : delimited_event) -> if is_ended event.origin then mark_released event)
+    (fun (event : delimited_event) -> if is_released event then Atomic.set event.owner None)
     (Atomic.get stream.owned_events);
-  retain_only (fun event -> Option.is_some event.owner) stream.owned_events
+  retain_only
+    (fun (event : delimited_event) -> Option.is_some (Atomic.get event.owner))
+    stream.owned_events
 
 let no_stream =
   {
@@ -1672,10 +1681,8 @@ let finished ~attempt events =
   let queried =
     List.filter_map
       (fun (event : delimited_event) ->
-        if event.is_released then None
-        else
-          let status = Cuda.cu_event_query_of event.event event.origin in
-          Option.map (fun status -> (event, status)) (unless_ended status))
+        let status = on_event event Cuda.cu_event_query_unreleased in
+        Option.map (fun status -> (event, status)) (unless_ended status))
       events
   in
   List.iter
@@ -1700,10 +1707,13 @@ let finished ~attempt events =
 let release_stream ~completed stream =
   release_lifetimes ~completed stream;
   forget_released stream;
-  (* A released event no longer retains its context, which must outlive the pushes and pops. *)
-  let owners = List.map (fun (event : delimited_event) -> event.owner) completed.events in
+  (* A released event no longer retains its context, which must outlive the pushes and pops. Read
+     before the test whether the event is released: another thread can release it in between. *)
+  let owners =
+    List.map (fun (event : delimited_event) -> Atomic.get event.owner) completed.events
+  in
   let covered, others =
-    List.filter (fun event -> not event.is_released) completed.events
+    List.filter (fun event -> not (is_released event)) completed.events
     |> List.partition (same_context completed.checked_in)
   in
   attempt_all (fun attempt ->
@@ -2941,9 +2951,9 @@ module Stream = struct
     let totals =
       List.fold_left
         (fun (tot, unr, unf) e ->
-          (* Read once: the hook of the query can release the event. *)
-          if is_released e then (tot + 1, unr, unf)
-          else (tot + 1, unr + 1, if query_event e.event then unf else unf + 1))
+          let status = on_event e Cuda.cu_event_query_unreleased in
+          if is_skipped status then (tot + 1, unr, unf)
+          else (tot + 1, unr + 1, if check_event_query status then unf else unf + 1))
         (0, 0, 0) (Atomic.get stream.owned_events)
     in
     (* The stream's finalizer destroys the events. *)
@@ -3345,7 +3355,7 @@ module Event = struct
     !@result
 
   let query event =
-    let finished = query_event event in
+    let finished = check_event_query (Cuda.cu_event_query event) in
     keep_alive event;
     finished
 
@@ -3365,11 +3375,12 @@ module Event = struct
     check "cu_event_synchronize" @@ Cuda.cu_event_synchronize event;
     keep_alive event
 
-  let wait ?(external_ = false) stream event =
+  let uint_of_cu_event_wait_flags ~external_ =
     let open Cuda_ffi.Types_generated in
-    let flags =
-      Unsigned.UInt.of_int64 @@ if external_ then cu_event_wait_external else cu_event_wait_default
-    in
+    Unsigned.UInt.of_int64 @@ if external_ then cu_event_wait_external else cu_event_wait_default
+
+  let wait ?(external_ = false) stream event =
+    let flags = uint_of_cu_event_wait_flags ~external_ in
     check "cu_stream_wait_event"
     @@ with_live_stream ~func:"Event.wait" stream (fun handle ->
         Cuda.cu_stream_wait_event handle event flags);
@@ -3382,12 +3393,8 @@ module Delimited_event = struct
   let sexp_of_t = sexp_of_delimited_event
 
   let query event =
-    is_released event
-    ||
-    let finished = Event.query event.event in
-    (* The event keeps its stream alive, whose finalizer would destroy it. *)
-    keep_alive event;
-    finished
+    let status = on_event event Cuda.cu_event_query_unreleased in
+    is_skipped status || check_event_query status
 
   let record ?blocking_sync ?interprocess ?(external_ = false) stream =
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
@@ -3406,22 +3413,24 @@ module Delimited_event = struct
             raise @@ Use_after_free { func = "Delimited_event.record"; arg = "event" });
         (* The recording hook can destroy the stream, which then no longer releases its events. *)
         check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
-        let owner = Some (Remember (stream, keep_ctx_alive)) in
-        let result = { event; origin; is_released = false; owner } in
+        let owner = Atomic.make (Some (Remember (stream, keep_ctx_alive))) in
+        let result = { event; origin; state = new_event_state (); owner } in
         add_to stream.owned_events result;
         (* A reset since the driver call has not seen the event. *)
         if is_ended origin then forget_released stream;
         result)
 
   let synchronize event =
-    if not event.is_released then
-      clean_up "cu_event_synchronize" (Cuda.cu_event_synchronize_of event.event event.origin);
+    clean_up "cu_event_synchronize" (on_event event Cuda.cu_event_synchronize_unreleased);
     release_event event
 
-  let wait ?external_ stream event =
-    if not (is_released event) then (
-      Event.wait ?external_ stream event.event;
-      keep_alive event)
+  let wait ?(external_ = false) stream event =
+    if not (is_released event) then
+      let flags = Event.uint_of_cu_event_wait_flags ~external_ in
+      clean_up "cu_stream_wait_event"
+      @@ on_event event (fun cu_event state origin ->
+          with_live_stream ~func:"Event.wait" stream (fun handle ->
+              Cuda.cu_stream_wait_event_unreleased handle flags cu_event state origin))
 
   let is_released = is_released
 end

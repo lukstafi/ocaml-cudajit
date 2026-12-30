@@ -2,6 +2,13 @@
 
 ### Fixed
 
+- Several threads or domains can use delimited events at once, and release them by
+  synchronizing them or their stream. Synchronizing `Stream.no_stream` in two
+  domains crashed the process, even if each had a context of its own, since one
+  could use an event that the other was destroying. `Delimited_event.is_released`
+  is no longer true for a moment for an event that the driver then refuses to
+  destroy (#78).
+
 - What `cuda_call_hook` makes in a new context when it hears of its creation by
   `Context.create` keeps that context alive. The context could be destroyed under
   a stream, an event, a module or memory made there, and the next synchronization

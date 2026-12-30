@@ -1,0 +1,4 @@
+no_stream in two contexts: PASS
+no_stream in one context: PASS
+one stream: PASS
+a stream that is destroyed: PASS
