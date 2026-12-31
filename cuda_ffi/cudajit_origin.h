@@ -198,10 +198,14 @@ static inline CUresult cudajit_cuStreamCreateWithPriority_in(CUstream *stream, u
   return status == CUDA_SUCCESS ? cuStreamCreateWithPriority(stream, flags, priority) : status;
 }
 
+/* The handle alone tells whether the driver made an event: it stays null after a
+   refusal. The caller starts with null, and may never see the status. */
 static inline CUresult cudajit_cuEventCreate_in(CUevent *event, unsigned int flags,
                                                 uint64_t *origin) {
-  const CUresult status = cudajit_read_origin(origin);
-  return status == CUDA_SUCCESS ? cuEventCreate(event, flags) : status;
+  CUresult status = cudajit_read_origin(origin);
+  if (status == CUDA_SUCCESS) status = cuEventCreate(event, flags);
+  if (status != CUDA_SUCCESS) *event = NULL;
+  return status;
 }
 
 /* The origin of a graph is that of the captured stream. So this one only tells

@@ -2,6 +2,13 @@
 
 ### Fixed
 
+- `Delimited_event.record` destroys its event exactly once if an exception of a
+  finalizer or a signal handler interrupts it. The next synchronization of the
+  stream could destroy the event again, which can crash the process, or the event
+  was never destroyed. It was not destroyed either if a finalizer destroyed the
+  stream meanwhile: now that raises `Use_after_free`. `Event.create` does not lose
+  its event to such an exception anymore either (#108).
+
 - `Context.push_current`, `set_current`, `enable_peer_access` and
   `disable_peer_access`, and `memcpy_peer` of `Deviceptr` and `Stream`, keep the
   contexts they are given alive until the driver call has returned. On its last use,

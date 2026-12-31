@@ -1,0 +1,9 @@
+(test
+ (name test_interrupted_record)
+ (libraries cudajit.cuda sexplib0)
+ (modes native)
+ (foreign_stubs
+  (language c)
+  (names pending_signal))
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true)))

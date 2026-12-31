@@ -1474,9 +1474,10 @@ module Delimited_event : sig
 
   val record : ?blocking_sync:bool -> ?interprocess:bool -> ?external_:bool -> Stream.t -> t
   (** Combines {!Event.create} and {!Event.record} to create an event owned by the given stream. If
-      either step raises after the event was created, the event is destroyed immediately and the
-      stream does not own it. If {!cuda_call_hook} destroys the stream meanwhile, this also applies
-      and {!Use_after_free} is raised. *)
+      this raises after the event was created, also by an exception of a finalizer or a signal
+      handler, the event is destroyed immediately and the stream does not own it. If
+      {!cuda_call_hook} or a finalizer destroys the stream meanwhile, this also applies and
+      {!Use_after_free} is raised. *)
 
   val is_released : t -> bool
   (** Returns true if the delimited event is already released using

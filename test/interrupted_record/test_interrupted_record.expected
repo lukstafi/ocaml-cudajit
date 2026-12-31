@@ -1,0 +1,3 @@
+an exception: PASS
+an exception of a signal handler: PASS
+the stream destroyed: PASS

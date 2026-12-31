@@ -3342,23 +3342,32 @@ module Event = struct
       [ blocking_sync; disable_timing; interprocess ]
 
   (* [own] makes somebody responsible for destroying the event, whose handle its first argument
-     points to. The event is destroyed here if [own] raises. *)
-  let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false) own =
+     points to. If anything raises before [own] returns, [release] destroys the event.
+
+     This is [own_created] with the driver call inside. The binding allocates the status after that
+     call, where a finalizer can raise already. So the handle tells whether there is an event: it is
+     null until the driver has made one. *)
+  let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false)
+      ~release own =
     let open Ctypes in
-    let event = allocate_n cu_event ~count:1 in
+    let event = allocate cu_event (coerce (ptr void) cu_event null) in
     let lookup = begin_lookup () in
     let origin = lookup.made_in in
-    let status =
-      Cuda.cu_event_create_in event
-        (uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess)
-        origin
-    in
-    own_created "cu_event_create" status
-      ~release:(fun () -> destroy_event origin !@event)
-      (fun () -> own event origin (find_context lookup))
+    let flags = uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess in
+    try
+      check "cu_event_create" (Cuda.cu_event_create_in event flags origin);
+      own event origin (find_context lookup)
+    with exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      let event = !@event in
+      if not (is_null event) then quietly (release origin) event;
+      (* The context, which the hook can have dropped. *)
+      keep_alive lookup;
+      Printexc.raise_with_backtrace exn bt
 
   let create ?blocking_sync ?enable_timing ?interprocess () =
-    create_event ?blocking_sync ?enable_timing ?interprocess (fun event origin keep_ctx_alive ->
+    create_event ?blocking_sync ?enable_timing ?interprocess ~release:destroy_event
+      (fun event origin keep_ctx_alive ->
         (* Two OCaml values for one handle, and [finalise_last]: see [Module.load_data_ex]. *)
         let result = Ctypes.( !@ ) event and handle = Ctypes.( !@ ) event in
         Gc.finalise_last
@@ -3421,7 +3430,15 @@ module Delimited_event = struct
 
   let record ?blocking_sync ?interprocess ?(external_ = false) stream =
     check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
-    Event.create_event ?blocking_sync ~enable_timing:false ?interprocess
+    let state = new_event_state () in
+    (* Through [state], since the event can be on the stream's list already: whoever synchronizes
+       the stream must not destroy it again, and may have destroyed it before. *)
+    let release origin event =
+      let status = Cuda.cu_event_destroy_unreleased event state origin in
+      forget_released stream;
+      clean_up "cu_event_destroy" status
+    in
+    Event.create_event ?blocking_sync ~enable_timing:false ?interprocess ~release
       (fun event origin keep_ctx_alive ->
         let event = Ctypes.( !@ ) event in
         let flags = Event.uint_of_cu_event_record_flags ~external_ in
@@ -3434,13 +3451,14 @@ module Delimited_event = struct
         | None ->
             (* The creation hook can reset the context. *)
             raise @@ Use_after_free { func = "Delimited_event.record"; arg = "event" });
-        (* The recording hook can destroy the stream, which then no longer releases its events. *)
-        check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
         let owner = Atomic.make (Some (Remember (stream, keep_ctx_alive))) in
-        let result = { event; origin; state = new_event_state (); owner } in
+        let result = { event; origin; state; owner } in
         add_to stream.owned_events result;
         (* A reset since the driver call has not seen the event. *)
         if is_ended origin then forget_released stream;
+        (* The recording hook or a finalizer can have destroyed the stream. Checked only now that
+           the event is on the list: a destruction from here on finds it there. *)
+        check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
         result)
 
   let synchronize event =
