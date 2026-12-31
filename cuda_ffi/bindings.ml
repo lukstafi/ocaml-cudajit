@@ -339,6 +339,10 @@ module Functions (F : Ctypes.FOREIGN) = struct
 
   let cu_stream_end_capture_in =
     F.foreign "cudajit_cuStreamEndCapture_in"
+      F.(cu_stream @-> ptr cu_graph @-> ptr uint64_t @-> returning E.cu_result)
+
+  let cu_stream_end_capture_writing =
+    F.foreign "cudajit_cuStreamEndCapture_writing"
       F.(cu_stream @-> ptr cu_graph @-> ptr E.cu_result @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_graph_instantiate_with_flags_in =

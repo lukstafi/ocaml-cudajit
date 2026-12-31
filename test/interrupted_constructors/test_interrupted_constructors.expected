@@ -1,10 +1,21 @@
 Stream.create: PASS
+Stream.create during a capture: PASS
 Deviceptr.mem_alloc: PASS
+Deviceptr.mem_alloc during a capture: PASS
 Stream.mem_alloc: PASS
+Stream.mem_alloc during a capture: PASS
 Stream.mem_alloc on no_stream: PASS
+Stream.mem_alloc on no_stream during a capture: PASS
 Module.load_data_ex: PASS
+Module.load_data_ex during a capture: PASS
 Event.create: PASS
+Event.create during a capture: PASS
 Graph.end_capture: PASS
+Graph.end_capture during a capture: PASS
 Graph.instantiate: PASS
+Graph.instantiate during a capture: PASS
 Context.create: PASS
+Context.create during a capture: PASS
 Context.get_primary: PASS
+Context.get_primary during a capture: PASS
+Graph.end_capture, another capture begun: PASS

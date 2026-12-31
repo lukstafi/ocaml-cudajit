@@ -229,16 +229,22 @@ static inline CUresult cudajit_cuEventCreate_in(CUevent *event, unsigned int fla
 }
 
 /* The origin of a graph is that of the captured stream. So this one only tells
-   which context to retain, and need not be known. This writes the status too: a
-   refusal can also end the capture. */
+   which context to retain, and need not be known. */
 static inline CUresult cudajit_cuStreamEndCapture_in(CUstream stream, CUgraph *graph,
-                                                     CUresult *written, uint64_t *origin) {
+                                                     uint64_t *origin) {
   CUresult status;
   (void)cudajit_read_origin(origin);
   status = cuStreamEndCapture(stream, graph);
   if (status != CUDA_SUCCESS) *graph = NULL;
-  *written = status;
   return status;
+}
+
+/* Also writes the status, which the caller may never see: a refusal can end the
+   capture too, and then there is no graph to tell. */
+static inline CUresult cudajit_cuStreamEndCapture_writing(CUstream stream, CUgraph *graph,
+                                                          CUresult *written, uint64_t *origin) {
+  *written = cudajit_cuStreamEndCapture_in(stream, graph, origin);
+  return *written;
 }
 
 static inline CUresult cudajit_cuGraphInstantiateWithFlags_in(CUgraphExec *exec, CUgraph graph,

@@ -151,8 +151,8 @@ let quietly cleanup value = try cleanup value with _ -> ()
    of all streams. Captures started by other code are unknown here. *)
 let open_captures = Atomic.make 0
 
-(* For [Gc.finalise]: releases a value by [cleanup]. [keep] stays reachable until that is done, such
-   as the context that the release needs.
+(* For [Gc.finalise], and for a constructor that raises: releases a value by [cleanup]. [keep] stays
+   reachable until that is done, such as the context that the release needs.
 
    During a capture the driver refuses to unload a module, to free memory, and to synchronize a
    stream or destroy an executable graph, which mostly invalidates the capture too. It refuses to
@@ -1667,12 +1667,20 @@ let discount_open captures =
 
 (* Take one capture of the stream, or all of them, off the count. Whoever takes a capture off
    [captures] takes it off [open_captures], so none is taken off twice when a finalizer or another
-   thread destroys the stream while its capture is being ended. *)
-let rec discount_capture stream =
-  let captures = Atomic.get stream.captures in
-  if captures > 0 then
-    if Atomic.compare_and_set stream.captures captures (captures - 1) then discount_open 1
-    else discount_capture stream
+   thread destroys the stream while its capture is being ended.
+
+   An exception can come before the capture is off or after that. [counted] tells which: the stream
+   can have another capture by then, which must stay on the count. *)
+let discount_capture ?(counted = ref true) stream =
+  let again = ref !counted in
+  while !again do
+    let captures = Atomic.get stream.captures in
+    if captures = 0 then again := false
+    else if Atomic.compare_and_set stream.captures captures (captures - 1) then (
+      counted := false;
+      again := false;
+      discount_open 1)
+  done
 
 let discount_captures stream = discount_open (Atomic.exchange stream.captures 0)
 
@@ -2649,7 +2657,7 @@ module Module = struct
             Cuda.cu_module_unload_of cu_mod origin)
       in
       make_or_release cu_mod
-        ~release:(fun () -> unload !@cu_mod)
+        ~release:(fun () -> finalize ~keep:(find_context lookup) unload !@cu_mod)
         (fun () ->
           let status =
             Cuda.cu_module_load_data_ex_in cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
@@ -3582,10 +3590,11 @@ module Graph = struct
     let graph = allocate_n cu_graph ~count:1 in
     let lookup = begin_lookup () in
     let written = allocate Cuda_ffi.Types_generated.cu_result CUDA_ERROR_UNKNOWN in
+    let counted = ref true in
     let discount_ended = function
       | CUDA_SUCCESS | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | CUDA_ERROR_STREAM_CAPTURE_UNJOINED
       | CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
-          discount_capture stream
+          discount_capture ~counted stream
       | _ -> (* The stream has no capture, or joined another stream's. *) ()
     in
     make_or_release graph
@@ -3595,13 +3604,12 @@ module Graph = struct
           try
             let status =
               with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
-                  Cuda.cu_stream_end_capture_in handle graph written lookup.made_in)
+                  Cuda.cu_stream_end_capture_writing handle graph written lookup.made_in)
             in
             discount_ended status;
             status
           with exn ->
-            (* The driver can have ended the capture before its status was lost. If it is off the
-               count already, this does nothing. *)
+            (* The driver can have ended the capture before its status was lost. *)
             discount_ended !@written;
             raise exn
         in
@@ -3639,7 +3647,10 @@ module Graph = struct
     let lookup = begin_lookup () in
     make_or_release exec
       ~release:(fun () ->
-        clean_up "cu_graph_exec_destroy" (Cuda.cu_graph_exec_destroy_of !@exec origin))
+        let destroy exec =
+          clean_up "cu_graph_exec_destroy" (Cuda.cu_graph_exec_destroy_of exec origin)
+        in
+        finalize ~keep:(find_context lookup, captured_lifetimes) destroy !@exec)
       (fun () ->
         let status =
           Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero closed

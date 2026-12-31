@@ -39,5 +39,35 @@ new = ''
 name = "The count of open captures is changed after an allocation"
 red = "Graph.end_capture: FAIL"
 file = "src/cuda.ml"
-old = 'then discount_open 1'
-new = 'then (ignore (Sys.opaque_identity (ref captures)); discount_open 1)'
+old = 'discount_open 1)'
+new = 'ignore (Sys.opaque_identity (ref captures)); discount_open 1)'
+
+# What an exception does in the middle of [discount_open], which takes another domain otherwise.
+[[mutant]]
+name = "An interrupted discount is made twice"
+red = "Graph.end_capture, another capture begun: FAIL"
+edits = [
+  { file = "src/cuda.ml", old = 'counted := false;', new = '' },
+  { file = "src/cuda.ml", old = 'discount_open 1)', new = 'discount_open 1; ignore (Sys.opaque_identity (ref captures)))' },
+]
+
+[[mutant]]
+name = "Release what the driver has not made"
+red = "Context.get_primary: FAIL"
+file = "src/cuda.ml"
+old = 'if not (Unsigned.UInt64.equal made Unsigned.UInt64.zero) then quietly release ();'
+new = 'ignore made; quietly release ();'
+
+[[mutant]]
+name = "Unload a module during a capture"
+red = "Module.load_data_ex during a capture: FAIL"
+file = "src/cuda.ml"
+old = 'finalize ~keep:(find_context lookup) unload !@cu_mod'
+new = 'unload !@cu_mod'
+
+[[mutant]]
+name = "Destroy an executable graph during a capture"
+red = "Graph.instantiate during a capture: FAIL"
+file = "src/cuda.ml"
+old = 'finalize ~keep:(find_context lookup, captured_lifetimes) destroy !@exec'
+new = 'destroy !@exec'

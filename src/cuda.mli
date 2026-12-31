@@ -50,9 +50,10 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     fails or its hook raises too. This holds for {!Module.load_data_ex}, {!Deviceptr.mem_alloc},
     {!Stream.create}, {!Stream.mem_alloc}, {!Event.create}, {!Delimited_event.record},
     {!Graph.end_capture} and {!Graph.instantiate}. {!Context.create} and {!Context.get_primary}
-    leave the context to its finalizer instead, since what the hook made in it can still use it. A
-    refusal by the driver creates nothing, so nothing is released. Any other call that succeeded
-    keeps its effect when the hook raises.
+    leave the context to its finalizer instead, since what the hook made in it can still use it.
+    {!Module.load_data_ex} and {!Graph.instantiate} do so while a graph capture is open, since the
+    driver refuses the release then. A refusal by the driver creates nothing, so nothing is
+    released. Any other call that succeeded keeps its effect when the hook raises.
 
     A finalizer, and so its hook, can run during another call of this library. If it destroys there
     the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem},

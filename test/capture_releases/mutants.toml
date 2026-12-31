@@ -52,13 +52,13 @@ edits = [
 let queue = ref []
 let finalize ?''' },
   { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else queue := (fun () -> quietly cleanup value; ignore (Sys.opaque_identity keep)) :: !queue;' },
-  { file = "src/cuda.ml", old = 'then discount_open 1', new = '''
-then (
+  { file = "src/cuda.ml", old = 'discount_open 1)', new = '''
+(
       discount_open 1;
       if Atomic.get open_captures = 0 then (
         let releases = !queue in
         queue := [];
-        List.iter (fun release -> release ()) releases))''' },
+        List.iter (fun release -> release ()) releases)))''' },
 ]
 
 # No finalizer is running on the new domain, so OCaml can run one there in the middle of the release.
@@ -80,8 +80,8 @@ new = '(finalize ~keep cleanup)'
 name = "The end of one capture ends all"
 red = "last of two captures"
 file = "src/cuda.ml"
-old = 'then discount_open 1'
-new = 'then Atomic.set open_captures 0'
+old = 'discount_open 1)'
+new = 'Atomic.set open_captures 0)'
 
 [[mutant]]
 name = "A dropped capturing stream waits for itself"
@@ -146,7 +146,7 @@ red = "end overlapped by the stream's destruction"
 file = "src/cuda.ml"
 old = '''
 ->
-          discount_capture stream'''
+          discount_capture ~counted stream'''
 new = '''
 ->
           Atomic.decr stream.captures;
