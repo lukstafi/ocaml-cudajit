@@ -570,8 +570,8 @@ module Deviceptr : sig
       A launch on any stream retains the pointer until that stream is synchronized. Other
       operations, such as a copy or a memset of this module or of {!Stream}, do not. Before dropping
       the pointer, wait for their work as described at {!mem_free}. A variable in scope does not
-      keep the pointer alive after its last use: use it after the wait, for example by calling
-      {!mem_free}.
+      keep the pointer alive after its last use: use it after the wait, for example with
+      [ignore (Sys.opaque_identity ptr)].
 
       The pointer retains the context it was made in for as long as the pointer is reachable. So it
       stays usable if a finalizer of the caller's has made it reachable again and the driver refused
