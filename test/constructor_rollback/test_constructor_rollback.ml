@@ -142,8 +142,8 @@ let test_contexts ctx device =
     ~later:[ "cu_ctx_destroy" ] (fun () -> Context.create [ Context.SCHED_AUTO ] device);
   verdict "Context.create leaves the previous context current" (current () = before);
   Context.set_current ctx;
-  rolls_back "Context.get_primary" ~call:"cu_device_primary_ctx_retain"
-    ~expected:[ "cu_device_primary_ctx_release" ] (fun () -> Context.get_primary device)
+  rolls_back "Context.get_primary" ~call:"cu_device_primary_ctx_retain" ~expected:[]
+    ~later:[ "cu_device_primary_ctx_release" ] (fun () -> Context.get_primary device)
 
 let unload_calls = [ "cu_ctx_push_current"; "cu_module_unload"; "cu_ctx_pop_current" ]
 

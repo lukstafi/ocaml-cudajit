@@ -2,6 +2,13 @@
 
 ### Fixed
 
+- What `cuda_call_hook` makes in the primary context when it hears of the retain by
+  `Context.get_primary` keeps that context alive. If the context was still current
+  after its last value had been released, it could be reset under a stream, an event,
+  a module or memory made there, and a synchronization after a delimited event on
+  `Stream.no_stream` crashed the process. If the hook raises, `Context.get_primary`
+  now leaves the release to the finalizer (#106).
+
 - Several threads or domains can use delimited events at once, and release them by
   synchronizing them or their stream. Synchronizing `Stream.no_stream` in two
   domains crashed the process, even if each had a context of its own, since one

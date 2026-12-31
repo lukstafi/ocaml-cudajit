@@ -8,3 +8,13 @@ a module, hook returns: PASS
 a module, hook raises: PASS
 memory, hook returns: PASS
 memory, hook raises: PASS
+primary context, a delimited event on no_stream, hook returns: PASS
+primary context, a delimited event on no_stream, hook raises: PASS
+primary context, a stream, hook returns: PASS
+primary context, a stream, hook raises: PASS
+primary context, an event, hook returns: PASS
+primary context, an event, hook raises: PASS
+primary context, a module, hook returns: PASS
+primary context, a module, hook raises: PASS
+primary context, memory, hook returns: PASS
+primary context, memory, hook raises: PASS
