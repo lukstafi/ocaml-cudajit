@@ -525,7 +525,7 @@ module Deviceptr : sig
 
       An operation on a pointer keeps it alive until its driver call has returned, also when the
       program does not use the pointer again, so a finalizer cannot free the memory before that. The
-      work of an asynchronous operation can still be pending then: see {!Stream.mem_alloc}. *)
+      work of the operation can still be pending then: see {!mem_alloc} and {!Stream.mem_alloc}. *)
 
   type region = { base : t; offset_bytes : int }
   (** A non-owning borrow of a sub-region of a device allocation. The [base] [Deviceptr.t] retains
@@ -562,9 +562,16 @@ module Deviceptr : sig
 
       The pointer is finalized using
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__MEM.html#group__cuda__mem_1ga89b3f154e17cc89b6eea277dbdf5c93a}
-       cuMemFree}. This is safe
+       cuMemFree}, which works
       {{:https://stackoverflow.com/questions/70767180/cumemallocing-memory-in-one-cuda-context-and-freeing-it-in-another-why-does}
-       without needing to set the proper context}.
+       without needing to set the proper context}. The finalizer does not wait for work that uses
+      the memory, and CUDA does not promise that [cuMemFree] does: see {!mem_free}.
+
+      A launch on any stream retains the pointer until that stream is synchronized. Other
+      operations, such as a copy or a memset of this module or of {!Stream}, do not. Before dropping
+      the pointer, wait for their work as described at {!mem_free}. A variable in scope does not
+      keep the pointer alive after its last use: use it after the wait, for example by calling
+      {!mem_free}.
 
       The pointer retains the context it was made in for as long as the pointer is reachable. So it
       stays usable if a finalizer of the caller's has made it reachable again and the driver refused
