@@ -401,9 +401,10 @@ static inline CUresult cudajit_cuCtxPopCurrent_if(CUcontext context) {
 
 /* For a constructor that also records the event. */
 static inline CUresult cudajit_cuEventRecordWithFlags_of(CUevent event, CUstream stream,
-                                                         unsigned int flags,
+                                                         const int *closed, unsigned int flags,
                                                          const uint64_t *origin) {
   CUresult status = CUDAJIT_ENDED;
+  if (cudajit_is_closed(closed)) return CUDAJIT_CLOSED;
   cudajit_share(&cudajit_resets_lock);
   if (!cudajit_is_ended(origin)) status = cuEventRecordWithFlags(event, stream, flags);
   cudajit_unshare(&cudajit_resets_lock);

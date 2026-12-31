@@ -6,8 +6,9 @@
   finalizer or a signal handler interrupts it. The next synchronization of the
   stream could destroy the event again, which can crash the process, or the event
   was never destroyed. It was not destroyed either if a finalizer destroyed the
-  stream meanwhile: now that raises `Use_after_free`. `Event.create` does not lose
-  its event to such an exception anymore either (#108).
+  stream meanwhile, and the driver could get the destroyed stream: now that raises
+  `Use_after_free`. `Event.create` does not lose its event to such an exception
+  anymore either (#108).
 
 - `Context.push_current`, `set_current`, `enable_peer_access` and
   `disable_peer_access`, and `memcpy_peer` of `Deviceptr` and `Stream`, keep the

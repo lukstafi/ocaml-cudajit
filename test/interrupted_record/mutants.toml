@@ -1,4 +1,4 @@
-# Deliberate breakages of src/cuda.ml that test_interrupted_record must catch, each with the case
+# Deliberate breakages of the library that test_interrupted_record must catch, each with the case
 # that must fail (`red`). From the root of the repository, on a machine with a CUDA GPU, and not
 # with OCaml 5.0 to 5.2:
 #
@@ -45,3 +45,26 @@ new = '''
         check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
         add_to stream.owned_events result;
         if is_ended origin then forget_released stream;'''
+
+[[mutant]]
+name = "Do not check the stream right before the driver call"
+red = "the stream destroyed by a signal handler: FAIL"
+file = "cuda_ffi/cudajit_origin.h"
+old = '''
+  CUresult status = CUDAJIT_ENDED;
+  if (cudajit_is_closed(closed)) return CUDAJIT_CLOSED;'''
+new = '''
+  CUresult status = CUDAJIT_ENDED;
+  (void)closed;'''
+
+[[mutant]]
+name = "Leave a registered event to the stream when record raises"
+red = "an exception of a signal handler: FAIL"
+file = "src/cuda.ml"
+old = '''
+let release origin event =
+      let status'''
+new = '''
+let release origin event =
+      if List.exists (fun (e : delimited_event) -> e.state == state) (Atomic.get stream.owned_events) then () else
+      let status'''

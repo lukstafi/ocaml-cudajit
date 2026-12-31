@@ -3444,7 +3444,8 @@ module Delimited_event = struct
         let flags = Event.uint_of_cu_event_record_flags ~external_ in
         let recorded =
           with_live_stream ~func:"Event.record" stream (fun handle ->
-              Cuda.cu_event_record_with_flags_of event handle flags origin)
+              Cuda.cu_event_record_with_flags_of event handle stream.gate.closed flags origin)
+          |> unless_closed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ]
         in
         (match unless_ended recorded with
         | Some status -> check "cu_event_record_with_flags" status
