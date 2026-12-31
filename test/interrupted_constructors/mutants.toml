@@ -32,7 +32,7 @@ new = 'quietly destroy ctx;'
 name = "An end without a status leaves the capture counted"
 red = "Graph.end_capture: FAIL"
 file = "src/cuda.ml"
-old = 'discount_ended !@written;'
+old = 'if is_made graph then discount_capture ~counted stream;'
 new = ''
 
 [[mutant]]
@@ -55,19 +55,33 @@ edits = [
 name = "Release what the driver has not made"
 red = "Context.get_primary: FAIL"
 file = "src/cuda.ml"
-old = 'if not (Unsigned.UInt64.equal made Unsigned.UInt64.zero) then quietly release ();'
-new = 'ignore made; quietly release ();'
+old = 'if is_made handle then quietly release ();'
+new = 'ignore (is_made handle); quietly release ();'
 
 [[mutant]]
 name = "Unload a module during a capture"
 red = "Module.load_data_ex during a capture: FAIL"
 file = "src/cuda.ml"
-old = 'finalize ~keep:(find_context lookup) unload !@cu_mod'
+old = 'roll_back ~keep:(find_context lookup) attempt !@cu_mod'
 new = 'unload !@cu_mod'
 
 [[mutant]]
 name = "Destroy an executable graph during a capture"
 red = "Graph.instantiate during a capture: FAIL"
 file = "src/cuda.ml"
-old = 'finalize ~keep:(find_context lookup, captured_lifetimes) destroy !@exec'
-new = 'destroy !@exec'
+old = 'roll_back ~keep:(find_context lookup, captured_lifetimes) attempt !@exec'
+new = 'snd (attempt !@exec) ()'
+
+[[mutant]]
+name = "A module that the driver refused to unload has no owner"
+red = "Module.load_data_ex, a capture begun in the clean-up: FAIL"
+file = "src/cuda.ml"
+old = 'roll_back ~keep:(find_context lookup) attempt !@cu_mod'
+new = 'roll_back ~keep:(find_context lookup) (fun handle -> (false, snd (attempt handle))) !@cu_mod'
+
+[[mutant]]
+name = "An executable graph that the driver refused to destroy has no owner"
+red = "Graph.instantiate, a capture begun in the clean-up: FAIL"
+file = "src/cuda.ml"
+old = 'roll_back ~keep:(find_context lookup, captured_lifetimes) attempt !@exec'
+new = 'roll_back ~keep:(find_context lookup, captured_lifetimes) (fun handle -> (false, snd (attempt handle))) !@exec'

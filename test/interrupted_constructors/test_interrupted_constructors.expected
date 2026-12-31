@@ -8,12 +8,14 @@ Stream.mem_alloc on no_stream: PASS
 Stream.mem_alloc on no_stream during a capture: PASS
 Module.load_data_ex: PASS
 Module.load_data_ex during a capture: PASS
+Module.load_data_ex, a capture begun in the clean-up: PASS
 Event.create: PASS
 Event.create during a capture: PASS
 Graph.end_capture: PASS
 Graph.end_capture during a capture: PASS
 Graph.instantiate: PASS
 Graph.instantiate during a capture: PASS
+Graph.instantiate, a capture begun in the clean-up: PASS
 Context.create: PASS
 Context.create during a capture: PASS
 Context.get_primary: PASS

@@ -151,8 +151,8 @@ let quietly cleanup value = try cleanup value with _ -> ()
    of all streams. Captures started by other code are unknown here. *)
 let open_captures = Atomic.make 0
 
-(* For [Gc.finalise], and for a constructor that raises: releases a value by [cleanup]. [keep] stays
-   reachable until that is done, such as the context that the release needs.
+(* For [Gc.finalise]: releases a value by [cleanup]. [keep] stays reachable until that is done, such
+   as the context that the release needs.
 
    During a capture the driver refuses to unload a module, to free memory, and to synchronize a
    stream or destroy an executable graph, which mostly invalidates the capture too. It refuses to
@@ -178,6 +178,12 @@ let attempt_all steps =
         if !first_error = None then first_error := Some (exn, Printexc.get_raw_backtrace ()));
   match !first_error with None -> () | Some (exn, bt) -> Printexc.raise_with_backtrace exn bt
 
+(* Whether the driver has written a handle there. An address on the device has 64 bits, as a pointer
+   has on every platform of CUDA. *)
+let is_made handle =
+  let written = Ctypes.(!@(from_voidp uint64_t (to_voidp handle))) in
+  not (Unsigned.UInt64.equal written Unsigned.UInt64.zero)
+
 (* For a constructor: [make] makes the driver call, runs its hook, wraps the handle and registers
    its finalizer. Until [make] returns nobody else can release what the driver created, so any
    exception before that releases it here, and still reaches the caller when [release] fails or its
@@ -194,9 +200,7 @@ let make_or_release handle ~release make =
   try make ()
   with exn ->
     let bt = Printexc.get_raw_backtrace () in
-    (* An address on the device has 64 bits, as a pointer has on every platform of CUDA. *)
-    let made = Ctypes.(!@(from_voidp uint64_t (to_voidp handle))) in
-    if not (Unsigned.UInt64.equal made Unsigned.UInt64.zero) then quietly release ();
+    if is_made handle then quietly release ();
     ignore (Sys.opaque_identity make : unit -> _);
     Printexc.raise_with_backtrace exn bt
 
@@ -227,6 +231,30 @@ let is_ended origin = Cuda.ended origin <> 0
 let is_skipped = function
   | CUDA_ERROR_UNCATEGORIZED 0x10000L (* CUDAJIT_ENDED *) -> true
   | _ -> false
+
+let is_refused status = not (is_success status || is_skipped status)
+
+(* For the [release] of [make_or_release], if the driver refuses that during a capture. [attempt]
+   makes the driver call, and returns whether the driver refused it and a function that lets the
+   hook hear of it. The value stays owned after a refusal: a capture can have begun since the test
+   here, in a finalizer.
+
+   The retry is left to a finalizer, where no other one can begin a capture before the driver call.
+   So what the driver answers then is final. *)
+let roll_back ~keep attempt value =
+  let later () =
+    let release value =
+      let _refused, report = attempt value in
+      report ()
+    in
+    Stdlib.Gc.finalise (finalize ~keep release) value
+  in
+  if Atomic.get open_captures > 0 then later ()
+  else
+    let refused, report = attempt value in
+    (* Before the hook, which can raise. *)
+    if refused then later ();
+    report ()
 
 let unless_ended status = if is_skipped status then None else Some status
 let clean_up message status = if not (is_skipped status) then check message status
@@ -2103,18 +2131,26 @@ module Context = struct
     Unsigned.Size_t.to_int !@value
 end
 
-(* Makes the driver call [release] by [with_context]. Only then does the hook hear of the calls, in
-   the order they were made. An exception from one report hides neither the other reports nor an
-   exception that the caller of this function is already handling. *)
+(* Makes the driver call [release] by [with_context]. Returns whether the driver refused, and a
+   function that lets the hook hear of the calls, in the order they were made. An exception from one
+   report hides neither the other reports nor an exception that is being handled already. *)
 let release_in_context origin message release =
-  let report message = Option.iter (quietly (check message)) in
   let pushed, released = with_context origin release in
-  report "cu_ctx_push_current" pushed;
-  Option.iter
-    (fun (status, restored) ->
-      report message (unless_ended status);
-      report "cu_ctx_pop_current" (Some restored))
-    released
+  let refused =
+    match (pushed, released) with
+    | None, _ -> false
+    | Some _, None -> true
+    | Some _, Some (status, _) -> is_refused status
+  in
+  let report message = Option.iter (quietly (check message)) in
+  ( refused,
+    fun () ->
+      report "cu_ctx_push_current" pushed;
+      Option.iter
+        (fun (status, restored) ->
+          report message (unless_ended status);
+          report "cu_ctx_pop_current" (Some restored))
+        released )
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
 
@@ -2652,12 +2688,16 @@ module Module = struct
       let c_values = CArray.of_list (ptr void) option_values in
       let lookup = begin_lookup () in
       let origin = lookup.made_in in
-      let unload cu_mod =
+      let attempt cu_mod =
         release_in_context origin "cu_module_unload" (fun () ->
             Cuda.cu_module_unload_of cu_mod origin)
       in
+      let unload cu_mod =
+        let _refused, report = attempt cu_mod in
+        report ()
+      in
       make_or_release cu_mod
-        ~release:(fun () -> finalize ~keep:(find_context lookup) unload !@cu_mod)
+        ~release:(fun () -> roll_back ~keep:(find_context lookup) attempt !@cu_mod)
         (fun () ->
           let status =
             Cuda.cu_module_load_data_ex_in cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
@@ -3589,7 +3629,6 @@ module Graph = struct
     let origin = stream.origin in
     let graph = allocate_n cu_graph ~count:1 in
     let lookup = begin_lookup () in
-    let written = allocate Cuda_ffi.Types_generated.cu_result CUDA_ERROR_UNKNOWN in
     let counted = ref true in
     let discount_ended = function
       | CUDA_SUCCESS | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | CUDA_ERROR_STREAM_CAPTURE_UNJOINED
@@ -3604,13 +3643,14 @@ module Graph = struct
           try
             let status =
               with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
-                  Cuda.cu_stream_end_capture_writing handle graph written lookup.made_in)
+                  Cuda.cu_stream_end_capture_in handle graph lookup.made_in)
             in
             discount_ended status;
             status
           with exn ->
-            (* The driver can have ended the capture before its status was lost. *)
-            discount_ended !@written;
+            (* A graph tells that the driver has ended the capture, also if its status was lost.
+               Boundary: after a refusal that ended the capture there is none. *)
+            if is_made graph then discount_capture ~counted stream;
             raise exn
         in
         check "cu_stream_end_capture" status;
@@ -3647,10 +3687,11 @@ module Graph = struct
     let lookup = begin_lookup () in
     make_or_release exec
       ~release:(fun () ->
-        let destroy exec =
-          clean_up "cu_graph_exec_destroy" (Cuda.cu_graph_exec_destroy_of exec origin)
+        let attempt exec =
+          let status = Cuda.cu_graph_exec_destroy_of exec origin in
+          (is_refused status, fun () -> clean_up "cu_graph_exec_destroy" status)
         in
-        finalize ~keep:(find_context lookup, captured_lifetimes) destroy !@exec)
+        roll_back ~keep:(find_context lookup, captured_lifetimes) attempt !@exec)
       (fun () ->
         let status =
           Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero closed

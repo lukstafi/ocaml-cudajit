@@ -170,17 +170,13 @@ static inline int cudajit_is_closed(const int *closed) {
    stays null after a refusal. The caller starts with null, and may never see the
    status. */
 
-static inline CUresult cudajit_cuCtxCreate(CUcontext *context, unsigned int flags, CUdevice dev) {
-  const CUresult status = cudajit_cuCtxCreate_compat(context, flags, dev);
-  if (status != CUDA_SUCCESS) *context = NULL;
-  return status;
-}
-
 static inline CUresult cudajit_cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice dev) {
   const CUresult status = cuDevicePrimaryCtxRetain(context, dev);
   if (status != CUDA_SUCCESS) *context = NULL;
   return status;
 }
+/* For the binding, which has the name of the driver's function. */
+#define cuDevicePrimaryCtxRetain cudajit_cuDevicePrimaryCtxRetain
 
 static inline CUresult cudajit_cuMemAlloc_in(CUdeviceptr *ptr, size_t size, uint64_t *origin) {
   CUresult status = cudajit_read_origin(origin);
@@ -237,14 +233,6 @@ static inline CUresult cudajit_cuStreamEndCapture_in(CUstream stream, CUgraph *g
   status = cuStreamEndCapture(stream, graph);
   if (status != CUDA_SUCCESS) *graph = NULL;
   return status;
-}
-
-/* Also writes the status, which the caller may never see: a refusal can end the
-   capture too, and then there is no graph to tell. */
-static inline CUresult cudajit_cuStreamEndCapture_writing(CUstream stream, CUgraph *graph,
-                                                          CUresult *written, uint64_t *origin) {
-  *written = cudajit_cuStreamEndCapture_in(stream, graph, origin);
-  return *written;
 }
 
 static inline CUresult cudajit_cuGraphInstantiateWithFlags_in(CUgraphExec *exec, CUgraph graph,

@@ -16,8 +16,12 @@
     {!cuda_call_hook} does no such harm: the library expects it.
 
     The constructors listed there are an exception to this rule: what the driver has made by then is
-    destroyed once, or left to a finalizer. This does not cover a second exception that comes while
-    the first one is handled. *)
+    destroyed once, or left to a finalizer. This also holds if a graph capture is open, or begins
+    while the constructor cleans up. It does not cover:
+    - A second exception from outside, while the first one is handled.
+    - What a finalizer, a hook or another domain does meanwhile to the same value.
+    - An exception that interrupts {!Graph.end_capture} when the driver has ended the capture but
+      returned no graph. The capture then counts as open until its stream is destroyed. *)
 
 type result
 (** See
@@ -52,8 +56,10 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     {!Graph.end_capture} and {!Graph.instantiate}. {!Context.create} and {!Context.get_primary}
     leave the context to its finalizer instead, since what the hook made in it can still use it.
     {!Module.load_data_ex} and {!Graph.instantiate} do so while a graph capture is open, since the
-    driver refuses the release then. A refusal by the driver creates nothing, so nothing is
-    released. Any other call that succeeded keeps its effect when the hook raises.
+    driver refuses the release then. If a finalizer begins a capture just before the release, the
+    driver refuses it, which can invalidate that capture, and a finalizer tries once more. A refusal
+    by the driver creates nothing, so nothing is released. Any other call that succeeded keeps its
+    effect when the hook raises.
 
     A finalizer, and so its hook, can run during another call of this library. If it destroys there
     the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem},
@@ -1571,8 +1577,8 @@ module Graph : sig
       - A finalizer's release that has already started when a capture begins: on another thread, or
         because {!cuda_call_hook} begins the capture when it hears of a call of that release.
       - Explicit releases, such as {!Deviceptr.mem_free}, and those that a constructor makes after
-        {!cuda_call_hook} raised. They reach the driver during a capture too, and it can refuse
-        them.
+        {!cuda_call_hook} raised, except for {!Module.load_data_ex} and {!Graph.instantiate}. They
+        reach the driver during a capture too, and it can refuse them.
       - Memory that {!Stream.mem_alloc} allocated on the capturing stream during the capture. It
         belongs to the graph, which allocates it at each launch, and the finalizer's free comes too
         late to be a part of the graph. Free it by {!Stream.mem_free}, during the capture or after a

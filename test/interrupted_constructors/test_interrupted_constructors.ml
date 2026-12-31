@@ -27,22 +27,89 @@ let counting message f =
 
 let unseen f = with_hook (fun ~message:_ ~status:_ -> ()) f
 
-(* What a finalizer does before it raises, and what ends that before the last collection. *)
-type interruption = { points : point list; act : unit -> unit; settle : unit -> unit }
+(* What a finalizer does before it raises, what others do at each allocation after that, and what
+   ends that before the last collection. Then [again] tells whether to repeat the run. *)
+type interruption = {
+  points : point list;
+  act : unit -> unit;
+  later : unit -> unit;
+  settle : unit -> unit;
+  again : unit -> bool;
+}
 
 let only_raises =
-  { points = At_allocation :: List.init 5 (fun i -> Passes (i + 1)); act = ignore; settle = ignore }
+  {
+    points = At_allocation :: List.init 5 (fun i -> Passes (i + 1));
+    act = ignore;
+    later = ignore;
+    settle = ignore;
+    again = (fun () -> false);
+  }
 
 (* The driver refuses some releases during a capture. A refused one can invalidate the capture. *)
+let end_side_capture stream =
+  unseen (fun () ->
+      match Graph.end_capture stream with
+      | graph -> Graph.destroy graph
+      | exception Cuda_error _ -> ())
+
 let begins_capture () =
   let stream = Stream.create () in
-  let settle () =
-    unseen (fun () ->
-        match Graph.end_capture stream with
-        | graph -> Graph.destroy graph
-        | exception Cuda_error _ -> ())
+  {
+    only_raises with
+    points = [ At_allocation ];
+    act = (fun () -> Graph.begin_capture stream);
+    settle = (fun () -> end_side_capture stream);
+  }
+
+(* The capture begins at the first allocation after the exception, then at the second, and so on to
+   the last one. And after each it begins in the handler of a signal, at one of the next five points
+   where the runtime looks for signals: on the way into a driver call there is no allocation. *)
+let begins_capture_later () =
+  let stream = Stream.create () in
+  let target = ref 1 and allocations = ref 0 and passes = ref 0 and left = ref 0 in
+  let active = ref false and hit = ref false and began = ref false in
+  let begin_capture () =
+    began := true;
+    Graph.begin_capture stream
   in
-  { points = [ At_allocation ]; act = (fun () -> Graph.begin_capture stream); settle }
+  let on_signal _ =
+    if !active then (
+      decr left;
+      if !left = 0 then begin_capture () else if !left > 0 then pending_signal ())
+  in
+  Sys.set_signal Sys.sigint (Sys.Signal_handle on_signal);
+  let act () =
+    allocations := 0;
+    left := !passes;
+    active := true;
+    hit := false;
+    began := false
+  in
+  let later () =
+    incr allocations;
+    if !allocations = !target then (
+      hit := true;
+      if !passes = 0 then begin_capture () else pending_signal ())
+  in
+  let settle () =
+    active := false;
+    if !began then end_side_capture stream
+  in
+  let again () =
+    let repeat = !hit in
+    hit := false;
+    (match (repeat, !passes) with
+    | true, passed when passed < 5 -> passes := passed + 1
+    | true, _ ->
+        passes := 0;
+        incr target
+    | false, _ ->
+        passes := 0;
+        target := 1);
+    repeat
+  in
+  { points = [ At_allocation ]; act; later; settle; again }
 
 (* [prepare] returns the constructor and a check for after the collection, which is told whether the
    driver made something and whether the constructor raised. [destroyer] is the driver call that
@@ -80,7 +147,9 @@ let test ?(at_once = true) ?(refusals = false) ?(interruption = only_raises) ~de
           in
           let expected () = Bool.to_int !made in
           let[@inline never] interrupted () =
-            let reached_n, outcome = outcome_at_allocation ~point ~observe n interrupt make in
+            let reached_n, outcome =
+              outcome_at_allocation ~point ~observe ~later:interruption.later n interrupt make
+            in
             reached := reached_n;
             match outcome with
             | Ok value ->
@@ -103,7 +172,11 @@ let test ?(at_once = true) ?(refusals = false) ?(interruption = only_raises) ~de
     (try check ~made:!made ~raised:!acted with Failure what -> fail what);
     !reached
   in
-  List.iter (fun point -> at_each_allocation (run point)) interruption.points;
+  let rec repeat point n =
+    let reached = run point n in
+    if interruption.again () then repeat point n else reached
+  in
+  List.iter (fun point -> at_each_allocation (repeat point)) interruption.points;
   if not !tested then failwith "never interrupted after the driver call";
   if !failed then exit 1
 
@@ -186,14 +259,24 @@ let primary_context () =
       fun ~made:_ ~raised:_ -> ignore (Sys.opaque_identity ctx) )
 
 let constructors =
-  let case ?at_once name destroyer prepare =
+  let case ?at_once ?(captures = [ (" during a capture", begins_capture) ]) name destroyer prepare =
     let plain name = test ?at_once ~destroyer (prepare ()) name in
-    let during_capture name =
-      let prepare = prepare () in
-      let interruption = begins_capture () in
-      test ~at_once:false ~refusals:true ~interruption ~destroyer prepare name
+    let with_capture (suffix, interruption) =
+      let run name =
+        let prepare = prepare () in
+        let interruption = interruption () in
+        test ~at_once:false ~refusals:true ~interruption ~destroyer prepare name
+      in
+      (name ^ suffix, run)
     in
-    [ (name, plain); (name ^ " during a capture", during_capture) ]
+    (name, plain) :: List.map with_capture captures
+  in
+  (* The driver refuses to release these during a capture, and they have no other owner yet. *)
+  let captures =
+    [
+      (" during a capture", begins_capture);
+      (", a capture begun in the clean-up", begins_capture_later);
+    ]
   in
   List.concat
     [
@@ -205,10 +288,10 @@ let constructors =
           unchecked (fun () -> Stream.mem_alloc stream ~size_in_bytes));
       case "Stream.mem_alloc on no_stream" "cu_mem_free_async" (fun () ->
           unchecked (fun () -> Stream.mem_alloc Stream.no_stream ~size_in_bytes));
-      case "Module.load_data_ex" "cu_module_unload" module_;
+      case ~captures "Module.load_data_ex" "cu_module_unload" module_;
       case "Event.create" "cu_event_destroy" (fun () -> unchecked (fun () -> Event.create ()));
       case "Graph.end_capture" "cu_graph_destroy" (fun () -> captured_graph);
-      case "Graph.instantiate" "cu_graph_exec_destroy" executable_graph;
+      case ~captures "Graph.instantiate" "cu_graph_exec_destroy" executable_graph;
       case ~at_once:false "Context.create" "cu_ctx_destroy" (fun () -> created_context);
       case ~at_once:false "Context.get_primary" "cu_device_primary_ctx_release" primary_context;
     ]

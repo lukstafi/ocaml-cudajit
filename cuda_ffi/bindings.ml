@@ -13,13 +13,13 @@ module Functions (F : Ctypes.FOREIGN) = struct
      cuCtxCreate's arity, the shim keeps the classic (pctx, flags, dev) signature on every
      toolkit. *)
   let cu_ctx_create =
-    F.foreign "cudajit_cuCtxCreate"
+    F.foreign "cudajit_cuCtxCreate_compat"
       F.(ptr cu_context @-> uint @-> E.cu_device @-> returning E.cu_result)
 
   let cu_ctx_get_flags = F.foreign "cuCtxGetFlags" F.(ptr uint @-> returning E.cu_result)
 
   let cu_device_primary_ctx_retain =
-    F.foreign "cudajit_cuDevicePrimaryCtxRetain"
+    F.foreign "cuDevicePrimaryCtxRetain"
       F.(ptr cu_context @-> E.cu_device @-> returning E.cu_result)
 
   let cu_device_primary_ctx_release =
@@ -340,10 +340,6 @@ module Functions (F : Ctypes.FOREIGN) = struct
   let cu_stream_end_capture_in =
     F.foreign "cudajit_cuStreamEndCapture_in"
       F.(cu_stream @-> ptr cu_graph @-> ptr uint64_t @-> returning E.cu_result)
-
-  let cu_stream_end_capture_writing =
-    F.foreign "cudajit_cuStreamEndCapture_writing"
-      F.(cu_stream @-> ptr cu_graph @-> ptr E.cu_result @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_graph_instantiate_with_flags_in =
     F.foreign "cudajit_cuGraphInstantiateWithFlags_in"
