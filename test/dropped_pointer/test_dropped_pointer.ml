@@ -290,14 +290,20 @@ let () =
     (fun context -> Context.enable_peer_access context);
   last_use_of_context "Context.disable_peer_access" "cu_ctx_disable_peer_access" ~refused:true
     Context.disable_peer_access;
-  last_use_of_context "Deviceptr.memcpy_peer, destination context" "cu_memcpy_peer" (fun dst_ctx ->
+  (* The context of the copied memory, by a value that the memory does not retain. *)
+  let last_use_of_primary name =
+    last_use_of
+      ~make:(fun () -> Context.get_primary device)
+      ~release:"cu_device_primary_ctx_release" name
+  in
+  last_use_of_primary "Deviceptr.memcpy_peer, destination context" "cu_memcpy_peer" (fun dst_ctx ->
       Deviceptr.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx ~src:other ~src_ctx:ctx ());
-  last_use_of_context "Deviceptr.memcpy_peer, source context" "cu_memcpy_peer" (fun src_ctx ->
+  last_use_of_primary "Deviceptr.memcpy_peer, source context" "cu_memcpy_peer" (fun src_ctx ->
       Deviceptr.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx:ctx ~src:other ~src_ctx ());
-  last_use_of_context "Stream.memcpy_peer, destination context" "cu_memcpy_peer_async"
+  last_use_of_primary "Stream.memcpy_peer, destination context" "cu_memcpy_peer_async"
     (fun dst_ctx ->
       Stream.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx ~src:other ~src_ctx:ctx stream);
-  last_use_of_context "Stream.memcpy_peer, source context" "cu_memcpy_peer_async" (fun src_ctx ->
+  last_use_of_primary "Stream.memcpy_peer, source context" "cu_memcpy_peer_async" (fun src_ctx ->
       Stream.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx:ctx ~src:other ~src_ctx stream);
   let stored name test = if selected name then test name in
   let release = "cu_module_unload" in
