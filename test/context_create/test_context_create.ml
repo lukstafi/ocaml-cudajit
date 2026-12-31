@@ -84,8 +84,9 @@ let create =
 let get_primary =
   let arrange device =
     let[@inline never] retain () = Context.push_current (Context.get_primary device) in
-    retain ();
+    (* First, since a collection can release the context as soon as it is dropped. *)
     cuda_call_hook := Some (hooked ignore);
+    retain ();
     collect ();
     expect "the primary context is still retained" (!destroyed = 1);
     destroyed := 0

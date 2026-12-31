@@ -426,14 +426,16 @@ module Context : sig
        cuDevicePrimaryCtxRelease}. The underlying CUDA context will be reset once the last reference
       to it is released.
 
-      What is made while this context is current retains the context value as for {!create}. This
-      includes what {!cuda_call_hook} makes there when it hears of the retain: the primary context
-      can be current already. It does not include what an unrelated finalizer, or its hook, makes
-      there before that, if no other value of this context is alive. So the rule of {!create} for
-      finalizers also holds during this call.
+      Each call returns a value of its own, with its own reference. What is made while the context
+      is current, as listed for {!create}, retains a value of it that is alive, so the context is
+      not reset under it. That need not be the value of the latest call. This includes what
+      {!cuda_call_hook} makes there when it hears of the retain: the primary context can be current
+      already. It does not include what an unrelated finalizer, or its hook, makes there before
+      that, if no other value of this context is alive. So the rule of {!create} for finalizers also
+      holds during this call.
 
-      If the hook raises after the retain, that one reference is released by the finalizer, once
-      nothing that the hook made in the context is alive. *)
+      If the hook raises after the retain, the reference of this call is left to its finalizer,
+      which releases it once nothing retains the value of this call. *)
 
   val get_device : unit -> Device.t
   (** See
