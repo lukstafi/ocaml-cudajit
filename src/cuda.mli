@@ -389,7 +389,9 @@ module Context : sig
 
       An operation that is given a value from {!create} or {!get_primary} keeps it alive until its
       driver call has returned, also when the program does not use the value again. After that,
-      being current does not keep a context alive. *)
+      being current does not keep a context alive. Nor does a value from {!get_current},
+      {!pop_current} or {!Stream.get_context}: keep the one from {!create} or {!get_primary} alive
+      while you use it. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
