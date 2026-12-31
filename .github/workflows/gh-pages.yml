@@ -16,6 +16,8 @@ jobs:
   build:
     # Avoid Ubuntu 24.04, see: https://github.com/ocaml/opam/issues/5968
     runs-on: ubuntu-22.04
+    # Never above 30: see ci.yml.
+    timeout-minutes: 30
     permissions:
       contents: read
       pages: read
@@ -35,6 +37,15 @@ jobs:
         with:
           path: ~/.opam
           key: opam-ubuntu-22.04-5.2.0
+
+      # Why, and how it works: the same step in ci.yml.
+      - name: Keep setup-ocaml from installing packages we do not use
+        run: |
+          sudo tee /etc/apt/preferences.d/setup-ocaml-unused <<'END'
+          Package: darcs g++-multilib gcc-multilib
+          Pin: version *
+          Pin-Priority: -1
+          END
 
       - uses: ocaml/setup-ocaml@v3
         with:
@@ -66,6 +77,8 @@ jobs:
     # duplicate github-pages artifact.
     needs: build
     runs-on: ubuntu-latest
+    # Leaves room for the 10 minutes after which deploy-pages gives up by itself.
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write
