@@ -51,13 +51,14 @@ val cuda_call_hook : (message:string -> status:result -> unit) option ref
     keeps its effect when the hook raises.
 
     A finalizer, and so its hook, can run during another call of this library. If it destroys there
-    the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem}, {!Graph.instantiate}
-    or {!Graph.launch} is using, that call either takes effect or raises {!Use_after_free}: the
-    driver never gets the destroyed handle. This is about hooks that run in the thread of the call.
-    It does not cover another thread that destroys the value at the same time: see
-    {!Stream.destroy}. Nor does it cover the other calls on a stream, except for {!Stream.mem_free}.
-    They check the stream a moment earlier, and the driver can get a stream that a finalizer's hook
-    destroys in between. So such a hook must not destroy a stream that one of them may be using.
+    the stream or the graph that {!Stream.launch_kernel}, {!Stream.attach_mem},
+    {!Delimited_event.record}, {!Graph.instantiate} or {!Graph.launch} is using, that call either
+    takes effect or raises {!Use_after_free}: the driver never gets the destroyed handle. This is
+    about hooks that run in the thread of the call. It does not cover another thread that destroys
+    the value at the same time: see {!Stream.destroy}. Nor does it cover the other calls on a
+    stream, except for {!Stream.mem_free}. They check the stream a moment earlier, and the driver
+    can get a stream that a finalizer's hook destroys in between. So such a hook must not destroy a
+    stream that one of them may be using.
 
     The same holds for a {!Deviceptr.t} that the hook frees while it is an argument of a copy, of a
     memset, of {!Stream.attach_mem}, or of {!Stream.launch_kernel} as a [Tensor] or [Tensor_at],
@@ -1474,9 +1475,10 @@ module Delimited_event : sig
 
   val record : ?blocking_sync:bool -> ?interprocess:bool -> ?external_:bool -> Stream.t -> t
   (** Combines {!Event.create} and {!Event.record} to create an event owned by the given stream. If
-      either step raises after the event was created, the event is destroyed immediately and the
-      stream does not own it. If {!cuda_call_hook} destroys the stream meanwhile, this also applies
-      and {!Use_after_free} is raised. *)
+      this raises after the event was created, also by an exception of a finalizer or a signal
+      handler, the event is destroyed immediately and the stream does not own it. If
+      {!cuda_call_hook} or a finalizer destroys the stream meanwhile, this also applies and
+      {!Use_after_free} is raised. *)
 
   val is_released : t -> bool
   (** Returns true if the delimited event is already released using

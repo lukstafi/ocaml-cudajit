@@ -349,7 +349,7 @@ module Functions (F : Ctypes.FOREIGN) = struct
 
   let cu_event_record_with_flags_of =
     F.foreign "cudajit_cuEventRecordWithFlags_of"
-      F.(cu_event @-> cu_stream @-> uint @-> ptr uint64_t @-> returning E.cu_result)
+      F.(cu_event @-> cu_stream @-> ptr int @-> uint @-> ptr uint64_t @-> returning E.cu_result)
 
   let cu_mem_free_of =
     F.foreign "cudajit_cuMemFree_of" F.(cu_deviceptr @-> ptr uint64_t @-> returning E.cu_result)

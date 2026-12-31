@@ -1,0 +1,70 @@
+# Deliberate breakages of the library that test_interrupted_record must catch, each with the case
+# that must fail (`red`). From the root of the repository, on a machine with a CUDA GPU, and not
+# with OCaml 5.0 to 5.2:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red 'FAIL: ' \
+#     --mutants test/interrupted_record/mutants.toml -- \
+#     dune exec test/interrupted_record/test_interrupted_record.exe
+#
+# The head of ../refused_free/mutants.toml says where the tool comes from, what its exit statuses
+# mean, and what to do when an edit no longer applies.
+
+[[mutant]]
+name = "Release an interrupted event past its state"
+red = "an exception of a signal handler: FAIL"
+file = "src/cuda.ml"
+old = 'let status = Cuda.cu_event_destroy_unreleased event state origin in'
+new = 'let status = Cuda.cu_event_destroy_of event origin in'
+
+[[mutant]]
+name = "Take an event without a status for none"
+red = "an exception: FAIL"
+file = "src/cuda.ml"
+old = 'check "cu_event_create" (Cuda.cu_event_create_in event flags origin);'
+new = '''
+let status =
+        try Cuda.cu_event_create_in event flags origin
+        with exn ->
+          event <-@ coerce (ptr void) cu_event null;
+          raise exn
+      in
+      check "cu_event_create" status;'''
+
+[[mutant]]
+name = "Check the stream before the event is on its list"
+red = "the stream destroyed: FAIL"
+file = "src/cuda.ml"
+old = '''
+        add_to stream.owned_events result;
+        (* A reset since the driver call has not seen the event. *)
+        if is_ended origin then forget_released stream;
+        (* The recording hook or a finalizer can have destroyed the stream. Checked only now that
+           the event is on the list: a destruction from here on finds it there. *)
+        check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];'''
+new = '''
+        check_freed ~func:"Delimited_event.record" [ ("stream", stream.destroyed) ];
+        add_to stream.owned_events result;
+        if is_ended origin then forget_released stream;'''
+
+[[mutant]]
+name = "Do not check the stream right before the driver call"
+red = "the stream destroyed by a signal handler: FAIL"
+file = "cuda_ffi/cudajit_origin.h"
+old = '''
+  CUresult status = CUDAJIT_ENDED;
+  if (cudajit_is_closed(closed)) return CUDAJIT_CLOSED;'''
+new = '''
+  CUresult status = CUDAJIT_ENDED;
+  (void)closed;'''
+
+[[mutant]]
+name = "Leave a registered event to the stream when record raises"
+red = "an exception of a signal handler: FAIL"
+file = "src/cuda.ml"
+old = '''
+let release origin event =
+      let status'''
+new = '''
+let release origin event =
+      if List.exists (fun (e : delimited_event) -> e.state == state) (Atomic.get stream.owned_events) then () else
+      let status'''
