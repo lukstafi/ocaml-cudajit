@@ -52,9 +52,9 @@ edits = [
 let queue = ref []
 let finalize ?''' },
   { file = "src/cuda.ml", old = 'else Stdlib.Gc.finalise (finalize ~exempt ~keep cleanup) value;', new = 'else queue := (fun () -> quietly cleanup value; ignore (Sys.opaque_identity keep)) :: !queue;' },
-  { file = "src/cuda.ml", old = 'then Atomic.decr open_captures', new = '''
+  { file = "src/cuda.ml", old = 'then discount_open 1', new = '''
 then (
-      Atomic.decr open_captures;
+      discount_open 1;
       if Atomic.get open_captures = 0 then (
         let releases = !queue in
         queue := [];
@@ -80,7 +80,7 @@ new = '(finalize ~keep cleanup)'
 name = "The end of one capture ends all"
 red = "last of two captures"
 file = "src/cuda.ml"
-old = 'then Atomic.decr open_captures'
+old = 'then discount_open 1'
 new = 'then Atomic.set open_captures 0'
 
 [[mutant]]
@@ -128,10 +128,10 @@ red = "end refused on the wrong thread"
 file = "src/cuda.ml"
 old = '''
 | CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
-        discount'''
+          discount'''
 new = '''
 ->
-        discount'''
+          discount'''
 
 [[mutant]]
 name = "Every refused end ends a capture"
@@ -146,11 +146,11 @@ red = "end overlapped by the stream's destruction"
 file = "src/cuda.ml"
 old = '''
 ->
-        discount_capture stream'''
+          discount_capture stream'''
 new = '''
 ->
-        Atomic.decr stream.captures;
-        Atomic.decr open_captures'''
+          Atomic.decr stream.captures;
+          Atomic.decr open_captures'''
 
 [[mutant]]
 name = "A refused begin leaves a capture counted"

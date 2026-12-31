@@ -23,12 +23,12 @@ file = "src/cuda.ml"
 old = 'check "cu_event_create" (Cuda.cu_event_create_in event flags origin);'
 new = '''
 let status =
-        try Cuda.cu_event_create_in event flags origin
-        with exn ->
-          event <-@ coerce (ptr void) cu_event null;
-          raise exn
-      in
-      check "cu_event_create" status;'''
+          try Cuda.cu_event_create_in event flags origin
+          with exn ->
+            event <-@ coerce (ptr void) cu_event null;
+            raise exn
+        in
+        check "cu_event_create" status;'''
 
 [[mutant]]
 name = "Check the stream before the event is on its list"

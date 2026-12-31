@@ -166,24 +166,44 @@ static inline int cudajit_is_closed(const int *closed) {
   return result;
 }
 
-/* What is made. */
+/* What is made. The handle alone tells whether the driver made something: it
+   stays null after a refusal. The caller starts with null, and may never see the
+   status. */
+
+static inline CUresult cudajit_cuCtxCreate(CUcontext *context, unsigned int flags, CUdevice dev) {
+  const CUresult status = cudajit_cuCtxCreate_compat(context, flags, dev);
+  if (status != CUDA_SUCCESS) *context = NULL;
+  return status;
+}
+
+static inline CUresult cudajit_cuDevicePrimaryCtxRetain(CUcontext *context, CUdevice dev) {
+  const CUresult status = cuDevicePrimaryCtxRetain(context, dev);
+  if (status != CUDA_SUCCESS) *context = NULL;
+  return status;
+}
 
 static inline CUresult cudajit_cuMemAlloc_in(CUdeviceptr *ptr, size_t size, uint64_t *origin) {
-  const CUresult status = cudajit_read_origin(origin);
-  return status == CUDA_SUCCESS ? cuMemAlloc(ptr, size) : status;
+  CUresult status = cudajit_read_origin(origin);
+  if (status == CUDA_SUCCESS) status = cuMemAlloc(ptr, size);
+  if (status != CUDA_SUCCESS) *ptr = 0;
+  return status;
 }
 
 static inline CUresult cudajit_cuMemAllocAsync_in(CUdeviceptr *ptr, size_t size, CUstream stream,
                                                   uint64_t *origin) {
-  const CUresult status = cudajit_read_origin(origin);
-  return status == CUDA_SUCCESS ? cuMemAllocAsync(ptr, size, stream) : status;
+  CUresult status = cudajit_read_origin(origin);
+  if (status == CUDA_SUCCESS) status = cuMemAllocAsync(ptr, size, stream);
+  if (status != CUDA_SUCCESS) *ptr = 0;
+  return status;
 }
 
 static inline CUresult cudajit_cuModuleLoadDataEx_in(CUmodule *module, const void *image,
                                                      unsigned int count, CUjit_option *options,
                                                      void **values, uint64_t *origin) {
-  const CUresult status = cudajit_read_origin(origin);
-  return status == CUDA_SUCCESS ? cuModuleLoadDataEx(module, image, count, options, values) : status;
+  CUresult status = cudajit_read_origin(origin);
+  if (status == CUDA_SUCCESS) status = cuModuleLoadDataEx(module, image, count, options, values);
+  if (status != CUDA_SUCCESS) *module = NULL;
+  return status;
 }
 
 static inline CUresult cudajit_cuModuleGetGlobal_in(CUdeviceptr *ptr, size_t *size, CUmodule module,
@@ -194,12 +214,12 @@ static inline CUresult cudajit_cuModuleGetGlobal_in(CUdeviceptr *ptr, size_t *si
 
 static inline CUresult cudajit_cuStreamCreateWithPriority_in(CUstream *stream, unsigned int flags,
                                                              int priority, uint64_t *origin) {
-  const CUresult status = cudajit_read_origin(origin);
-  return status == CUDA_SUCCESS ? cuStreamCreateWithPriority(stream, flags, priority) : status;
+  CUresult status = cudajit_read_origin(origin);
+  if (status == CUDA_SUCCESS) status = cuStreamCreateWithPriority(stream, flags, priority);
+  if (status != CUDA_SUCCESS) *stream = NULL;
+  return status;
 }
 
-/* The handle alone tells whether the driver made an event: it stays null after a
-   refusal. The caller starts with null, and may never see the status. */
 static inline CUresult cudajit_cuEventCreate_in(CUevent *event, unsigned int flags,
                                                 uint64_t *origin) {
   CUresult status = cudajit_read_origin(origin);
@@ -209,20 +229,28 @@ static inline CUresult cudajit_cuEventCreate_in(CUevent *event, unsigned int fla
 }
 
 /* The origin of a graph is that of the captured stream. So this one only tells
-   which context to retain, and need not be known. */
+   which context to retain, and need not be known. This writes the status too: a
+   refusal can also end the capture. */
 static inline CUresult cudajit_cuStreamEndCapture_in(CUstream stream, CUgraph *graph,
-                                                     uint64_t *origin) {
+                                                     CUresult *written, uint64_t *origin) {
+  CUresult status;
   (void)cudajit_read_origin(origin);
-  return cuStreamEndCapture(stream, graph);
+  status = cuStreamEndCapture(stream, graph);
+  if (status != CUDA_SUCCESS) *graph = NULL;
+  *written = status;
+  return status;
 }
 
 static inline CUresult cudajit_cuGraphInstantiateWithFlags_in(CUgraphExec *exec, CUgraph graph,
                                                               unsigned long long flags,
                                                               const int *closed,
                                                               uint64_t *origin) {
+  CUresult status;
   (void)cudajit_read_origin(origin);
   if (cudajit_is_closed(closed)) return CUDAJIT_CLOSED;
-  return cuGraphInstantiateWithFlags(exec, graph, flags);
+  status = cuGraphInstantiateWithFlags(exec, graph, flags);
+  if (status != CUDA_SUCCESS) *exec = NULL;
+  return status;
 }
 
 /* Launches and checks. */

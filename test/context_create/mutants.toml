@@ -7,12 +7,12 @@ name = "The hook runs before the context is registered"
 red = "a delimited event on no_stream, hook returns: FAIL"
 file = "src/cuda.ml"
 old = '''
-        let ctx = !@created in
-        register_context ctx;'''
+          let ctx = !@created in
+          register_context ctx;'''
 new = '''
-        call_hook "cu_ctx_create" status;
-        let ctx = !@created in
-        register_context ctx;'''
+          call_hook "cu_ctx_create" status;
+          let ctx = !@created in
+          register_context ctx;'''
 
 [[mutant]]
 name = "The context is destroyed as soon as the hook raises"
@@ -33,14 +33,14 @@ name = "The hook runs before the primary context is registered"
 red = "primary context, a delimited event on no_stream, hook returns: FAIL"
 file = "src/cuda.ml"
 old = '''
-        let ctx = !@retained in'''
+          let ctx = !@retained in'''
 new = '''
-        call_hook "cu_device_primary_ctx_retain" status;
-        let ctx = !@retained in'''
+          call_hook "cu_device_primary_ctx_retain" status;
+          let ctx = !@retained in'''
 
 [[mutant]]
 name = "The primary context is released as soon as the hook raises"
 red = "primary context, a stream, hook raises: FAIL"
 file = "src/cuda.ml"
-old = 'if is_success status && Option.is_none !owned then quietly release ();'
-new = 'if is_success status then quietly release ();'
+old = 'if Option.is_none !owned then release ()'
+new = 'release ()'

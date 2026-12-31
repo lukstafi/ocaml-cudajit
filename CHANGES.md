@@ -2,6 +2,14 @@
 
 ### Fixed
 
+- `Stream.create`, `Deviceptr.mem_alloc`, `Stream.mem_alloc`, `Module.load_data_ex`,
+  `Graph.end_capture`, `Graph.instantiate`, `Context.create` and `Context.get_primary`
+  do not lose what the driver has made if an exception of a finalizer or a signal
+  handler interrupts them. It was never released if the exception came right after
+  the driver call, and `Context.create` left the lost context current. An interrupted
+  `Graph.end_capture` could also leave the capture counted as open, so that finalizers
+  released nothing until the stream was destroyed, or ever (#119).
+
 - `Delimited_event.record` destroys its event exactly once if an exception of a
   finalizer or a signal handler interrupts it. The next synchronization of the
   stream could destroy the event again, which can crash the process, or the event

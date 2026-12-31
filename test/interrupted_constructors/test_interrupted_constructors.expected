@@ -1,0 +1,10 @@
+Stream.create: PASS
+Deviceptr.mem_alloc: PASS
+Stream.mem_alloc: PASS
+Stream.mem_alloc on no_stream: PASS
+Module.load_data_ex: PASS
+Event.create: PASS
+Graph.end_capture: PASS
+Graph.instantiate: PASS
+Context.create: PASS
+Context.get_primary: PASS

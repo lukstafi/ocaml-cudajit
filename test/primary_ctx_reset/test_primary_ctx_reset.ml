@@ -99,37 +99,11 @@ let[@inline never] watched_launch stream =
 
 let memory () = (Deviceptr.mem_alloc ~size_in_bytes, Deviceptr.mem_free)
 
-(* Runs [f], and [action] at its [n]th allocation, as the hook of an unrelated finalizer could.
-   [later] runs at each one after that. Without [binding], the allocations of the generated binding
-   do not count: it allocates the status of a driver call before the library can see it. Returns
-   whether [f] got that far, and its result. *)
-let at_allocation ?(later = ignore) ?(binding = true) n action f =
-  let allocations = ref 0 in
-  let in_binding (allocation : Gc.Memprof.allocation) =
-    match Printexc.backtrace_slots allocation.callstack with
-    | Some slots when Array.length slots > 0 -> (
-        match Printexc.Slot.location slots.(0) with
-        | Some { filename; _ } -> Filename.basename (Filename.dirname filename) = "cuda_ffi"
-        | None -> false)
-    | _ -> false
-  in
-  let on_alloc allocation =
-    if binding || not (in_binding allocation) then (
-      incr allocations;
-      if !allocations = n then action () else if !allocations > n then later ());
-    None
-  in
-  let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
-  (match Scanf.sscanf Sys.ocaml_version "%d.%d" (fun major minor -> (major, minor)) with
-  | 5, (0 | 1 | 2) -> raise (Skipped "OCaml 5.0 to 5.2 lack Gc.Memprof")
-  | _ -> ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:1 tracker));
-  let result = Fun.protect ~finally:Gc.Memprof.stop f in
-  (!allocations >= n, result)
+let at_allocation ?later ?binding n action f =
+  if not Test_support.has_memprof then raise (Skipped "OCaml 5.0 to 5.2 lack Gc.Memprof");
+  Test_support.at_allocation ?later ?binding n action f
 
-(* Runs [test 1], [test 2] and so on, as long as they reach that allocation. *)
-let at_each_allocation test =
-  let rec loop n = if test n then loop (n + 1) else expect "no allocations" (n > 1) in
-  loop 1
+let at_each_allocation = Test_support.at_each_allocation
 
 (* [make] returns a value and what to call on it. The value from before a reset is dropped, or
    passed to the call and dropped then: only the calls [expected] follow. *)
@@ -578,18 +552,16 @@ let exception_in_reset () =
   expect "never after the driver's reset" (!ended > 0)
 
 (* The hook of [Event.create] retains the context once more, and another finalizer raises at each
-   allocation of that. The event still retains the context. This goes from the last allocation to
-   the first: an exception just after the driver's retain loses that reference, which would then
-   keep the context in all that follows. *)
+   allocation of that. The event still retains the context. *)
 let exception_in_get_primary () =
-  let create_event n action =
+  let create_event n =
     let reached = ref None in
     let retain () = ignore (Sys.opaque_identity (Context.get_primary (Lazy.force device))) in
     let hook ~message ~status:_ =
       if message = "cu_event_create" && !reached = None then
         reached :=
           Some
-            (match at_allocation n action retain with
+            (match at_allocation n (fun () -> raise Exit) retain with
             | reached, () -> reached
             | exception Exit -> true)
     in
@@ -606,18 +578,11 @@ let exception_in_get_primary () =
     expect_accepted (calls_of (fun () -> event := None));
     Option.get !reached
   in
-  let last = ref 0 in
-  at_each_allocation (fun n ->
-      let reached = create_event n ignore in
-      if reached then last := n;
-      reached);
-  for n = !last downto 1 do
-    ignore (create_event n (fun () -> raise Exit))
-  done
+  at_each_allocation create_event
 
 (* Another finalizer raises at each allocation of [Context.create], once the driver has made the new
    context. That must not stay current: nothing retains it, so a collection would destroy it under
-   what is made in it. An exception in the generated binding can still leave it current. *)
+   what is made in it. *)
 let exception_in_context_create () =
   let caller = Context.create [] (Lazy.force device) in
   let interrupted = ref 0 in
@@ -625,7 +590,7 @@ let exception_in_context_create () =
       let raise_exit () = if Context.get_current () <> caller then raise Exit in
       let make () = Context.create [] (Lazy.force device) in
       let[@inline never] create () =
-        match at_allocation ~binding:false n raise_exit make with
+        match at_allocation n raise_exit make with
         | reached, ctx -> (reached, unwind () = [ ctx; caller ])
         | exception Exit ->
             incr interrupted;

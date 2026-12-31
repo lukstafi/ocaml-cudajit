@@ -2,11 +2,9 @@
    raises, the event that the driver made must be destroyed at once, and only once. If it returns,
    the event is destroyed or on the list of its stream, and not both. *)
 open Cuda
+open Test_support
 
 exception Interrupted
-
-(* Leaves a signal pending, for its handler to run at the next point. *)
-external pending_signal : unit -> unit = "test_pending_signal" [@@noalloc]
 
 let with_hook hook f =
   let previous = !cuda_call_hook in
@@ -15,15 +13,11 @@ let with_hook hook f =
 
 (* Whether this is the status that the generated binding allocates once the driver has made the
    event. An exception there comes before the hook hears of the event. *)
-let is_creation_status (allocation : Gc.Memprof.allocation) =
-  match Printexc.backtrace_slots allocation.callstack with
-  | Some slots when Array.length slots > 1 -> (
-      match (Printexc.Slot.location slots.(0), Printexc.Slot.name slots.(1)) with
-      | Some { filename; _ }, Some caller ->
-          Filename.basename (Filename.dirname filename) = "cuda_ffi"
-          && String.ends_with ~suffix:"create_event" caller
-      | _ -> false)
-  | _ -> false
+let is_creation_status allocation =
+  match caller_of_binding allocation with
+  | Some caller ->
+      List.exists (String.starts_with ~prefix:"create_event") (String.split_on_char '.' caller)
+  | None -> false
 
 type run = {
   reached : bool; (* The [n]th allocation. *)
@@ -31,47 +25,17 @@ type run = {
   returned : bool;
 }
 
-(* Where the interruption comes: at the [n]th allocation itself, or in the handler of a signal that
-   is pending from then on. The runtime also looks for signals where nothing is allocated, such as
-   on the way into a driver call. [Passes i] is for the [i]th time after the allocation that it
-   does. *)
-type point = At_allocation | Passes of int
-
 let record_interrupted_at point n action stream =
-  let count = ref 0 and created = ref false and returned = ref false in
-  let passes = ref (match point with At_allocation -> 0 | Passes i -> i) in
-  (* A handler that interrupted [on_alloc] would hide the creation. *)
-  let in_on_alloc = ref false and postponed = ref false in
-  let on_alloc allocation =
-    in_on_alloc := true;
-    if is_creation_status allocation then created := true;
-    if not !returned then incr count;
-    let now = !count = n && not !returned in
-    in_on_alloc := false;
-    if now && point = At_allocation then action ();
-    if now || !postponed then (
-      postponed := false;
-      if point <> At_allocation then pending_signal ());
-    None
+  let created = ref false in
+  let observe allocation = if is_creation_status allocation then created := true in
+  let reached, outcome =
+    outcome_at_allocation ~point ~observe n action (fun () -> Delimited_event.record stream)
   in
-  let on_signal _ =
-    if !in_on_alloc then postponed := true
-    else if not !returned then (
-      decr passes;
-      if !passes = 0 then action () else if !passes > 0 then pending_signal ())
-  in
-  Sys.set_signal Sys.sigint (Sys.Signal_handle on_signal);
-  let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
-  ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:2 tracker);
-  (match
-     ignore (Sys.opaque_identity (Delimited_event.record stream));
-     returned := true
-   with
-  | () | (exception (Interrupted | Use_after_free _ | Cuda_error _)) -> Gc.Memprof.stop ()
-  | exception exn ->
-      Gc.Memprof.stop ();
-      raise exn);
-  { reached = !count >= n; created = !created; returned = !returned }
+  match outcome with
+  | Ok _ -> { reached; created = !created; returned = true }
+  | Error (Interrupted | Use_after_free _ | Cuda_error _) ->
+      { reached; created = !created; returned = false }
+  | Error exn -> raise exn
 
 (* How many events the stream has yet to destroy. This makes no driver call, which could crash on an
    event that is destroyed already. *)
@@ -145,9 +109,9 @@ let run_in_process name =
   status = 0
 
 let () =
-  match (Array.to_list Sys.argv, Scanf.sscanf Sys.ocaml_version "%d.%d" (fun a b -> (a, b))) with
-  | [ _; name ], _ -> run (List.find (fun (case, _, _) -> case = name) cases)
-  | _, (5, (0 | 1 | 2)) ->
+  match Sys.argv with
+  | [| _; name |] -> run (List.find (fun (case, _, _) -> case = name) cases)
+  | _ when not has_memprof ->
       prerr_endline "Not tested: OCaml 5.0 to 5.2 lack Gc.Memprof";
       List.iter (fun (name, _, _) -> Printf.printf "%s: PASS\n" name) cases
   | _ ->

@@ -11,9 +11,13 @@
     Do not let an exception from outside interrupt a call of this library. A finalizer of the
     program can raise one at any allocation, and so can a signal handler: that of [Sys.catch_break]
     for Ctrl-C, or one that implements a timeout. It can come between a driver call and the note
-    that the call was made. What the library was making or releasing can then leak, or be released
-    twice, which can crash the process. An exception from {!cuda_call_hook} does no such harm: the
-    library expects it. *)
+    that the call was made. What the library was releasing can then leak, or be released twice,
+    which can crash the process, and work that was launched can lose what it uses. An exception from
+    {!cuda_call_hook} does no such harm: the library expects it.
+
+    The constructors listed there are an exception to this rule: what the driver has made by then is
+    destroyed once, or left to a finalizer. This does not cover a second exception that comes while
+    the first one is handled. *)
 
 type result
 (** See
