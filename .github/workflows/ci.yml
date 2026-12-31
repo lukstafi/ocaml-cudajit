@@ -25,6 +25,10 @@ jobs:
           - "5.3"
           - "5.5"
     runs-on: ${{ matrix.os }}
+    # On the job, because it is setup-ocaml that stalls: its apt downloads can slow to a trickle,
+    # and one job took two hours. Slowed jobs have still gone green after up to 34 minutes, so
+    # leave room for them. A cold opam cache alone takes under 20.
+    timeout-minutes: 45
     steps:
     - name: Set git to use LF
       if: ${{ matrix.os == 'windows-latest' && matrix.ocaml-compiler < 5.2 }}
