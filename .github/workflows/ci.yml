@@ -53,6 +53,17 @@ jobs:
       run: |
         $x64 = Join-Path $env:CUDA_PATH 'bin\x64'
         if (Test-Path $x64) { Add-Content -Path $env:GITHUB_PATH -Value $x64 }
+    # setup-ocaml installs these, which we do not use, and has no input to skip them. It does
+    # leave out what apt cannot install. The multilib pair also upgrades all of gcc: 168 MB
+    # with the rest, 26 minutes when the Ubuntu mirror is slow.
+    - name: Keep setup-ocaml from installing packages we do not use
+      if: runner.os == 'Linux'
+      run: |
+        sudo tee /etc/apt/preferences.d/setup-ocaml-unused <<'END'
+        Package: darcs g++-multilib gcc-multilib
+        Pin: version *
+        Pin-Priority: -1
+        END
     - uses: ocaml/setup-ocaml@v3
       with:
         ocaml-compiler: ${{ matrix.ocaml-compiler }}
