@@ -16,6 +16,8 @@ jobs:
   build:
     # Avoid Ubuntu 24.04, see: https://github.com/ocaml/opam/issues/5968
     runs-on: ubuntu-22.04
+    # Never above 30: see ci.yml.
+    timeout-minutes: 30
     permissions:
       contents: read
       pages: read
@@ -75,6 +77,8 @@ jobs:
     # duplicate github-pages artifact.
     needs: build
     runs-on: ubuntu-latest
+    # Leaves room for the 10 minutes after which deploy-pages gives up by itself.
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write
