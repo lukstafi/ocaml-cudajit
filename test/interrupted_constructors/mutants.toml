@@ -1,0 +1,87 @@
+# Deliberate breakages of src/cuda.ml that test_interrupted_constructors must catch, each with the
+# case that must fail (`red`). From the root of the repository, on a machine with a CUDA GPU, and
+# not with OCaml 5.0 to 5.2:
+#
+#   <ludics>/scripts/run-against-base.sh --command --red ': FAIL: ' \
+#     --mutants test/interrupted_constructors/mutants.toml -- \
+#     dune exec test/interrupted_constructors/test_interrupted_constructors.exe
+#
+# The head of ../refused_free/mutants.toml says where the tool comes from, what its exit statuses
+# mean, and what to do when an edit no longer applies.
+
+[[mutant]]
+name = "Take a stream without a status for none"
+red = "Stream.create: FAIL"
+file = "src/cuda.ml"
+old = '''
+(Cuda.cu_stream_create_with_priority_in stream flags lower_priority origin);'''
+new = '''
+(try Cuda.cu_stream_create_with_priority_in stream flags lower_priority origin
+           with exn ->
+             stream <-@ coerce (ptr void) cu_stream null;
+             raise exn);'''
+
+[[mutant]]
+name = "Release what has an owner"
+red = "Context.create: FAIL"
+file = "src/cuda.ml"
+old = 'quietly (fun () -> clean_up "cu_ctx_pop_current" (Cuda.cu_ctx_pop_current_if ctx)) ();'
+new = 'quietly destroy ctx;'
+
+[[mutant]]
+name = "An end without a status leaves the capture counted"
+red = "Graph.end_capture: FAIL"
+file = "src/cuda.ml"
+old = 'if is_made graph then discount_capture ~counted stream;'
+new = ''
+
+[[mutant]]
+name = "The count of open captures is changed after an allocation"
+red = "Graph.end_capture: FAIL"
+file = "src/cuda.ml"
+old = 'discount_open 1)'
+new = 'ignore (Sys.opaque_identity (ref captures)); discount_open 1)'
+
+# What an exception does in the middle of [discount_open], which takes another domain otherwise.
+[[mutant]]
+name = "An interrupted discount is made twice"
+red = "Graph.end_capture, another capture begun: FAIL"
+edits = [
+  { file = "src/cuda.ml", old = 'counted := false;', new = '' },
+  { file = "src/cuda.ml", old = 'discount_open 1)', new = 'discount_open 1; ignore (Sys.opaque_identity (ref captures)))' },
+]
+
+[[mutant]]
+name = "Release what the driver has not made"
+red = "Context.get_primary: FAIL"
+file = "src/cuda.ml"
+old = 'if is_made handle then quietly release ();'
+new = 'ignore (is_made handle); quietly release ();'
+
+[[mutant]]
+name = "Unload a module during a capture"
+red = "Module.load_data_ex during a capture: FAIL"
+file = "src/cuda.ml"
+old = 'roll_back ~keep:(find_context lookup) attempt !@cu_mod'
+new = 'unload !@cu_mod'
+
+[[mutant]]
+name = "Destroy an executable graph during a capture"
+red = "Graph.instantiate during a capture: FAIL"
+file = "src/cuda.ml"
+old = 'roll_back ~keep:(find_context lookup, captured_lifetimes) attempt !@exec'
+new = 'snd (attempt !@exec) ()'
+
+[[mutant]]
+name = "A module that the driver refused to unload has no owner"
+red = "Module.load_data_ex, a capture begun in the clean-up: FAIL"
+file = "src/cuda.ml"
+old = 'roll_back ~keep:(find_context lookup) attempt !@cu_mod'
+new = 'roll_back ~keep:(find_context lookup) (fun handle -> (false, snd (attempt handle))) !@cu_mod'
+
+[[mutant]]
+name = "An executable graph that the driver refused to destroy has no owner"
+red = "Graph.instantiate, a capture begun in the clean-up: FAIL"
+file = "src/cuda.ml"
+old = 'roll_back ~keep:(find_context lookup, captured_lifetimes) attempt !@exec'
+new = 'roll_back ~keep:(find_context lookup, captured_lifetimes) (fun handle -> (false, snd (attempt handle))) !@exec'

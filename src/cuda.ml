@@ -178,21 +178,30 @@ let attempt_all steps =
         if !first_error = None then first_error := Some (exn, Printexc.get_raw_backtrace ()));
   match !first_error with None -> () | Some (exn, bt) -> Printexc.raise_with_backtrace exn bt
 
-(* Finishes a constructor after its driver call: runs the call's hook, then [own], which wraps the
-   handle and registers its finalizer. Until [own] returns nobody else can release what the driver
-   created, so any exception before that releases it here, and still reaches the caller when
-   [release] fails or its hook raises too. After a refusal there is nothing to release.
+(* Whether the driver has written a handle there. An address on the device has 64 bits, as a pointer
+   has on every platform of CUDA. *)
+let is_made handle =
+  let written = Ctypes.(!@(from_voidp uint64_t (to_voidp handle))) in
+  not (Unsigned.UInt64.equal written Unsigned.UInt64.zero)
 
-   [own] looks the context up, and so keeps it alive through [release]: the hook can drop the
+(* For a constructor: [make] makes the driver call, runs its hook, wraps the handle and registers
+   its finalizer. Until [make] returns nobody else can release what the driver created, so any
+   exception before that releases it here, and still reaches the caller when [release] fails or its
+   hook raises too.
+
+   The driver writes to [handle], which must be null before. The handle tells whether there is
+   anything to release, since the status can be lost: the binding allocates it after the driver
+   call, where a finalizer can raise already. After a refusal the handle is null: see
+   cuda_ffi/cudajit_origin.h.
+
+   [make] looks the context up, and so keeps it alive through [release]: the hook can drop the
    caller's last reference to it. *)
-let own_created message status ~release own =
-  try
-    check message status;
-    own ()
+let make_or_release handle ~release make =
+  try make ()
   with exn ->
     let bt = Printexc.get_raw_backtrace () in
-    if is_success status then quietly release ();
-    ignore (Sys.opaque_identity own : unit -> _);
+    if is_made handle then quietly release ();
+    ignore (Sys.opaque_identity make : unit -> _);
     Printexc.raise_with_backtrace exn bt
 
 (* When and in which context the driver made something: see cuda_ffi/cudajit_origin.h.
@@ -222,6 +231,30 @@ let is_ended origin = Cuda.ended origin <> 0
 let is_skipped = function
   | CUDA_ERROR_UNCATEGORIZED 0x10000L (* CUDAJIT_ENDED *) -> true
   | _ -> false
+
+let is_refused status = not (is_success status || is_skipped status)
+
+(* For the [release] of [make_or_release], if the driver refuses that during a capture. [attempt]
+   makes the driver call, and returns whether the driver refused it and a function that lets the
+   hook hear of it. The value stays owned after a refusal: a capture can have begun since the test
+   here, in a finalizer.
+
+   The retry is left to a finalizer, where no other one can begin a capture before the driver call.
+   So what the driver answers then is final. *)
+let roll_back ~keep attempt value =
+  let later () =
+    let release value =
+      let _refused, report = attempt value in
+      report ()
+    in
+    Stdlib.Gc.finalise (finalize ~keep release) value
+  in
+  if Atomic.get open_captures > 0 then later ()
+  else
+    let refused, report = attempt value in
+    (* Before the hook, which can raise. *)
+    if refused then later ();
+    report ()
 
 let unless_ended status = if is_skipped status then None else Some status
 let clean_up message status = if not (is_skipped status) then check message status
@@ -1642,17 +1675,42 @@ let count_capture stream =
   Atomic.incr open_captures;
   Atomic.incr stream.captures
 
+(* [Atomic.fetch_and_add] allocates in OCaml 5.5, so it could raise instead of changing the count.
+   This can raise only before that: on entry, or when another domain made it try again. *)
+let take_off_open captures =
+  while
+    let open_ = Atomic.get open_captures in
+    not (Atomic.compare_and_set open_captures open_ (open_ - captures))
+  do
+    ()
+  done
+
+(* For captures that are off the count of their stream already. If they stayed on this one, no
+   finalizer would release anything anymore. So an exception waits until they are off. *)
+let discount_open captures =
+  try take_off_open captures
+  with exn ->
+    take_off_open captures;
+    raise exn
+
 (* Take one capture of the stream, or all of them, off the count. Whoever takes a capture off
    [captures] takes it off [open_captures], so none is taken off twice when a finalizer or another
-   thread destroys the stream while its capture is being ended. *)
-let rec discount_capture stream =
-  let captures = Atomic.get stream.captures in
-  if captures > 0 then
-    if Atomic.compare_and_set stream.captures captures (captures - 1) then Atomic.decr open_captures
-    else discount_capture stream
+   thread destroys the stream while its capture is being ended.
 
-let discount_captures stream =
-  ignore (Atomic.fetch_and_add open_captures (-Atomic.exchange stream.captures 0) : int)
+   An exception can come before the capture is off or after that. [counted] tells which: the stream
+   can have another capture by then, which must stay on the count. *)
+let discount_capture ?(counted = ref true) stream =
+  let again = ref !counted in
+  while !again do
+    let captures = Atomic.get stream.captures in
+    if captures = 0 then again := false
+    else if Atomic.compare_and_set stream.captures captures (captures - 1) then (
+      counted := false;
+      again := false;
+      discount_open 1)
+  done
+
+let discount_captures stream = discount_open (Atomic.exchange stream.captures 0)
 
 let same_context origin (event : delimited_event) =
   Nativeint.equal (context_address origin) (context_address event.origin)
@@ -1820,8 +1878,8 @@ let begin_lookup () =
   in
   { made_in = new_origin (); finish }
 
-(* The value, if this library created the context and the value is still reachable. For [own] of
-   [own_created]: it allocates, and what the driver made has no owner before that. *)
+(* The value, if this library created the context and the value is still reachable. For [make] of
+   [make_or_release]: it allocates, and what the driver made has no owner before that. *)
 let find_context lookup =
   let context = context_address lookup.made_in in
   (* The same address can be registered more than once (e.g. two [Context.get_primary] calls for the
@@ -1903,36 +1961,35 @@ module Context = struct
     let open Unsigned.UInt in
     let flags = List.fold_left (fun flags flag -> Infix.(flags lor uint_of_flag flag)) zero flags in
     let owned = ref None in
-    let status = Cuda.cu_ctx_create created flags device in
-    (* Unlike [own_created], this attaches the finalizer before the hook runs: what the hook makes
-       while the context is current has to find [ctx] to retain it. Boundary: what an unrelated
-       finalizer makes between the driver call and [register_context] does not find it. *)
-    try
-      if is_success status then (
-        let ctx = !@created in
-        register_context ctx;
-        (* [finalise_last], with a closure that does not capture [ctx]: see [register_context]. This
-           does not wait for the end of a capture, since the driver allows it then. *)
-        let addr = raw_address_of_ptr @@ to_voidp ctx in
-        let finalizer =
-          quietly (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr)
-        in
-        (* No allocation from the finalizer on: an exception in between would destroy twice. *)
-        let result = Some ctx in
-        Stdlib.Gc.finalise_last finalizer ctx;
-        owned := result);
-      check "cu_ctx_create" status;
-      Option.get !owned
-    with exn ->
-      let bt = Printexc.get_raw_backtrace () in
-      (match !owned with
+    let release () =
+      match !owned with
       | Some ctx ->
           (* What the hook has made can still use the context. So this only takes it off the
              caller's stack, and leaves its destruction to the finalizer. *)
           quietly (fun () -> clean_up "cu_ctx_pop_current" (Cuda.cu_ctx_pop_current_if ctx)) ();
           keep_alive ctx
-      | None -> if is_success status then quietly destroy !@created);
-      Printexc.raise_with_backtrace exn bt
+      | None -> destroy !@created
+    in
+    (* Unlike the other constructors, this attaches the finalizer before the hook runs: what the
+       hook makes while the context is current has to find [ctx] to retain it. Boundary: what an
+       unrelated finalizer makes between the driver call and [register_context] does not find it. *)
+    make_or_release created ~release (fun () ->
+        let status = Cuda.cu_ctx_create created flags device in
+        if is_success status then (
+          let ctx = !@created in
+          register_context ctx;
+          (* [finalise_last], with a closure that does not capture [ctx]: see [register_context].
+             This does not wait for the end of a capture, since the driver allows it then. *)
+          let addr = raw_address_of_ptr @@ to_voidp ctx in
+          let finalizer =
+            quietly (fun () -> destroy @@ coerce (ptr void) cu_context @@ ptr_of_raw_address addr)
+          in
+          (* No allocation from the finalizer on: an exception in between would destroy twice. *)
+          let result = Some ctx in
+          Stdlib.Gc.finalise_last finalizer ctx;
+          owned := result);
+        check "cu_ctx_create" status;
+        Option.get !owned)
 
   let get_flags () : flags =
     let open Ctypes in
@@ -2003,25 +2060,24 @@ module Context = struct
     let retained = allocate_n cu_context ~count:1 in
     let release () = Device.primary_ctx_release device in
     let owned = ref None in
-    let status = Cuda.cu_device_primary_ctx_retain retained device in
     (* The finalizer comes before the hook for the reason given in [create], with the same boundary:
-       the primary context can be current here although no value retained it. *)
-    try
-      if is_success status then (
-        let ctx = !@retained in
-        let result = Some ctx in
-        (* [finalise_last], and before the registration: see [register_context]. *)
-        Stdlib.Gc.finalise_last (quietly release) ctx;
-        owned := result;
-        register_context ctx);
-      check "cu_device_primary_ctx_retain" status;
-      Option.get !owned
-    with exn ->
-      let bt = Printexc.get_raw_backtrace () in
-      (* Once there is a finalizer, the release is left to it: what the hook has made can still use
-         the context. *)
-      if is_success status && Option.is_none !owned then quietly release ();
-      Printexc.raise_with_backtrace exn bt
+       the primary context can be current here although no value retained it.
+
+       Once there is a finalizer, the release is left to it: what the hook has made can still use
+       the context. *)
+    make_or_release retained
+      ~release:(fun () -> if Option.is_none !owned then release ())
+      (fun () ->
+        let status = Cuda.cu_device_primary_ctx_retain retained device in
+        if is_success status then (
+          let ctx = !@retained in
+          let result = Some ctx in
+          (* [finalise_last], and before the registration: see [register_context]. *)
+          Stdlib.Gc.finalise_last (quietly release) ctx;
+          owned := result;
+          register_context ctx);
+        check "cu_device_primary_ctx_retain" status;
+        Option.get !owned)
 
   let synchronize () =
     let status, completed = check_completed no_stream Cuda.cu_ctx_synchronize_in in
@@ -2075,18 +2131,26 @@ module Context = struct
     Unsigned.Size_t.to_int !@value
 end
 
-(* Makes the driver call [release] by [with_context]. Only then does the hook hear of the calls, in
-   the order they were made. An exception from one report hides neither the other reports nor an
-   exception that the caller of this function is already handling. *)
+(* Makes the driver call [release] by [with_context]. Returns whether the driver refused, and a
+   function that lets the hook hear of the calls, in the order they were made. An exception from one
+   report hides neither the other reports nor an exception that is being handled already. *)
 let release_in_context origin message release =
-  let report message = Option.iter (quietly (check message)) in
   let pushed, released = with_context origin release in
-  report "cu_ctx_push_current" pushed;
-  Option.iter
-    (fun (status, restored) ->
-      report message (unless_ended status);
-      report "cu_ctx_pop_current" (Some restored))
-    released
+  let refused =
+    match (pushed, released) with
+    | None, _ -> false
+    | Some _, None -> true
+    | Some _, Some (status, _) -> is_refused status
+  in
+  let report message = Option.iter (quietly (check message)) in
+  ( refused,
+    fun () ->
+      report "cu_ctx_push_current" pushed;
+      Option.iter
+        (fun (status, restored) ->
+          report message (unless_ended status);
+          report "cu_ctx_pop_current" (Some restored))
+        released )
 
 let bigarray_start_not_managed arr = Ctypes_bigarray.unsafe_address arr
 
@@ -2211,7 +2275,7 @@ module Deviceptr = struct
     let deviceptr = allocate_n cu_deviceptr ~count:1 in
     let lookup = begin_lookup () in
     let origin = lookup.made_in in
-    let status = Cuda.cu_mem_alloc_in deviceptr (Unsigned.Size_t.of_int size_in_bytes) origin in
+    let size = Unsigned.Size_t.of_int size_in_bytes in
     let own () =
       let keep_ctx_alive = find_context lookup in
       let result =
@@ -2224,7 +2288,11 @@ module Deviceptr = struct
       result
     in
     (* The wrapper's finalizer retries a free that the driver refuses. *)
-    own_created "cu_mem_alloc" status ~release:(fun () -> mem_free (own ())) own
+    make_or_release deviceptr
+      ~release:(fun () -> mem_free (own ()))
+      (fun () ->
+        check "cu_mem_alloc" (Cuda.cu_mem_alloc_in deviceptr size origin);
+        own ())
 
   let memcpy_H_to_D_at ~dst_offset ~dst:(Deviceptr { ptr; _ } as dst) ~(src : unit Ctypes.ptr)
       ~size_in_bytes =
@@ -2620,20 +2688,25 @@ module Module = struct
       let c_values = CArray.of_list (ptr void) option_values in
       let lookup = begin_lookup () in
       let origin = lookup.made_in in
-      let unload cu_mod =
+      let attempt cu_mod =
         release_in_context origin "cu_module_unload" (fun () ->
             Cuda.cu_module_unload_of cu_mod origin)
       in
-      let status =
-        Cuda.cu_module_load_data_ex_in cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
-          (CArray.start c_options) (CArray.start c_values) origin
+      let unload cu_mod =
+        let _refused, report = attempt cu_mod in
+        report ()
       in
-      (* The Bigarrays in [options] own the storage behind the log buffer addresses. *)
-      ignore (Sys.opaque_identity options);
-      version_refused := status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION;
-      own_created "cu_module_load_data_ex" status
-        ~release:(fun () -> unload !@cu_mod)
+      make_or_release cu_mod
+        ~release:(fun () -> roll_back ~keep:(find_context lookup) attempt !@cu_mod)
         (fun () ->
+          let status =
+            Cuda.cu_module_load_data_ex_in cu_mod (to_voidp ptx.Nvrtc.ptx) (CArray.length c_options)
+              (CArray.start c_options) (CArray.start c_values) origin
+          in
+          (* The Bigarrays in [options] own the storage behind the log buffer addresses. *)
+          ignore (Sys.opaque_identity options);
+          version_refused := status = CUDA_ERROR_UNSUPPORTED_PTX_VERSION;
+          check "cu_module_load_data_ex" status;
           let keep_ctx_alive = find_context lookup in
           (* Two OCaml values for one handle: the finalizer must not hold [result]. *)
           let result = !@cu_mod and handle = !@cu_mod in
@@ -2898,10 +2971,6 @@ module Stream = struct
         (free_on_no_stream, free_on_no_stream, lookup.made_in, fun () -> find_context lookup)
     in
     let size = Unsigned.Size_t.of_int size_in_bytes in
-    let status =
-      with_live_stream ~func:"Stream.mem_alloc" stream (fun handle ->
-          Cuda.cu_mem_alloc_async_in deviceptr size handle lookup.made_in)
-    in
     let own () =
       let keep_ctx_alive = find_context () in
       let result =
@@ -2914,7 +2983,13 @@ module Stream = struct
     in
     (* The hook can destroy [stream]. [mem_free] then frees without the dead handle. The wrapper's
        finalizer retries a free that the driver refuses. *)
-    own_created "cu_mem_alloc_async" status ~release:(fun () -> free (own ())) own
+    make_or_release deviceptr
+      ~release:(fun () -> free (own ()))
+      (fun () ->
+        check "cu_mem_alloc_async"
+        @@ with_live_stream ~func:"Stream.mem_alloc" stream (fun handle ->
+            Cuda.cu_mem_alloc_async_in deviceptr size handle lookup.made_in);
+        own ())
 
   let memcpy_H_to_D_at ~dst_offset ~dst:(Deviceptr { ptr; _ } as dst) ~(src : unit Ctypes.ptr)
       ~size_in_bytes stream =
@@ -3124,43 +3199,37 @@ module Stream = struct
     let stream = allocate_n cu_stream ~count:1 in
     let lookup = begin_lookup () in
     let origin = lookup.made_in in
-    let status =
-      Cuda.cu_stream_create_with_priority_in stream
-        (uint_of_cu_stream_flags ~non_blocking)
-        lower_priority origin
-    in
-    let stream =
-      (* The handle has never been exposed, so [release] has no queued work to drain. *)
-      own_created "cu_stream_create_with_priority" status
-        ~release:(fun () ->
-          clean_up "cu_stream_destroy" (Cuda.cu_stream_destroy_of !@stream origin))
-        (fun () ->
-          let args_lifetimes = Atomic.make [] in
-          let owner =
-            {
-              args_lifetimes;
-              owned_events = Atomic.make [];
-              stream = !@stream;
-              keep_ctx_alive = find_context lookup;
-              origin;
-              capture_baseline = None;
-              captures = Atomic.make 0;
-              destroyed = Atomic.make false;
-              gate = open_gate ();
-            }
-          in
-          (* Nobody else can end the capture of an unreachable stream, so waiting for it would never
-             finish. The driver lets the destruction end it, and spares other captures. *)
-          let exempt stream = Atomic.get stream.captures > 0 in
-          let destroy_dropped = finalize ~exempt ~keep:args_lifetimes destroy in
-          ignore (register live_streams (context_address origin) owner : stream Weak.t);
-          (* Nothing may raise from the count on. Before it, [own_created] destroys the handle;
-             after it, the finalizer does, and takes the stream off the count. *)
-          Atomic.incr total_live_streams;
-          Stdlib.Gc.finalise destroy_dropped owner;
-          owner)
-    in
-    stream
+    let flags = uint_of_cu_stream_flags ~non_blocking in
+    (* The handle has never been exposed, so [release] has no queued work to drain. *)
+    make_or_release stream
+      ~release:(fun () -> clean_up "cu_stream_destroy" (Cuda.cu_stream_destroy_of !@stream origin))
+      (fun () ->
+        check "cu_stream_create_with_priority"
+          (Cuda.cu_stream_create_with_priority_in stream flags lower_priority origin);
+        let args_lifetimes = Atomic.make [] in
+        let owner =
+          {
+            args_lifetimes;
+            owned_events = Atomic.make [];
+            stream = !@stream;
+            keep_ctx_alive = find_context lookup;
+            origin;
+            capture_baseline = None;
+            captures = Atomic.make 0;
+            destroyed = Atomic.make false;
+            gate = open_gate ();
+          }
+        in
+        (* Nobody else can end the capture of an unreachable stream, so waiting for it would never
+           finish. The driver lets the destruction end it, and spares other captures. *)
+        let exempt stream = Atomic.get stream.captures > 0 in
+        let destroy_dropped = finalize ~exempt ~keep:args_lifetimes destroy in
+        ignore (register live_streams (context_address origin) owner : stream Weak.t);
+        (* Nothing may raise from the count on. Before it, [make_or_release] destroys the handle;
+           after it, the finalizer does, and takes the stream off the count. *)
+        Atomic.incr total_live_streams;
+        Stdlib.Gc.finalise destroy_dropped owner;
+        owner)
 
   let get_context stream =
     let open Ctypes in
@@ -3342,28 +3411,19 @@ module Event = struct
       [ blocking_sync; disable_timing; interprocess ]
 
   (* [own] makes somebody responsible for destroying the event, whose handle its first argument
-     points to. If anything raises before [own] returns, [release] destroys the event.
-
-     This is [own_created] with the driver call inside. The binding allocates the status after that
-     call, where a finalizer can raise already. So the handle tells whether there is an event: it is
-     null until the driver has made one. *)
+     points to. If anything raises before [own] returns, [release] destroys the event. *)
   let create_event ?(blocking_sync = false) ?(enable_timing = false) ?(interprocess = false)
       ~release own =
     let open Ctypes in
-    let event = allocate cu_event (coerce (ptr void) cu_event null) in
+    let event = allocate_n cu_event ~count:1 in
     let lookup = begin_lookup () in
     let origin = lookup.made_in in
     let flags = uint_of_cu_event_flags ~blocking_sync ~enable_timing ~interprocess in
-    try
-      check "cu_event_create" (Cuda.cu_event_create_in event flags origin);
-      own event origin (find_context lookup)
-    with exn ->
-      let bt = Printexc.get_raw_backtrace () in
-      let event = !@event in
-      if not (is_null event) then quietly (release origin) event;
-      (* The context, which the hook can have dropped. *)
-      keep_alive lookup;
-      Printexc.raise_with_backtrace exn bt
+    make_or_release event
+      ~release:(fun () -> release origin !@event)
+      (fun () ->
+        check "cu_event_create" (Cuda.cu_event_create_in event flags origin);
+        own event origin (find_context lookup))
 
   let create ?blocking_sync ?enable_timing ?interprocess () =
     create_event ?blocking_sync ?enable_timing ?interprocess ~release:destroy_event
@@ -3569,18 +3629,31 @@ module Graph = struct
     let origin = stream.origin in
     let graph = allocate_n cu_graph ~count:1 in
     let lookup = begin_lookup () in
-    let status =
-      with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
-          Cuda.cu_stream_end_capture_in handle graph lookup.made_in)
+    let counted = ref true in
+    let discount_ended = function
+      | CUDA_SUCCESS | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | CUDA_ERROR_STREAM_CAPTURE_UNJOINED
+      | CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
+          discount_capture ~counted stream
+      | _ -> (* The stream has no capture, or joined another stream's. *) ()
     in
-    (match status with
-    | CUDA_SUCCESS | CUDA_ERROR_STREAM_CAPTURE_INVALIDATED | CUDA_ERROR_STREAM_CAPTURE_UNJOINED
-    | CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD ->
-        discount_capture stream
-    | _ -> (* The stream has no capture, or joined another stream's. *) ());
-    own_created "cu_stream_end_capture" status
+    make_or_release graph
       ~release:(fun () -> clean_up "cu_graph_destroy" (Cuda.cu_graph_destroy_of !@graph origin))
       (fun () ->
+        let status =
+          try
+            let status =
+              with_live_stream ~func:"Graph.end_capture" stream (fun handle ->
+                  Cuda.cu_stream_end_capture_in handle graph lookup.made_in)
+            in
+            discount_ended status;
+            status
+          with exn ->
+            (* A graph tells that the driver has ended the capture, also if its status was lost.
+               Boundary: after a refusal that ended the capture there is none. *)
+            if is_made graph then discount_capture ~counted stream;
+            raise exn
+        in
+        check "cu_stream_end_capture" status;
         let keep_ctx_alive = find_context lookup in
         let result =
           Graph
@@ -3612,17 +3685,23 @@ module Graph = struct
     let open Ctypes in
     let exec = allocate_n cu_graph_exec ~count:1 in
     let lookup = begin_lookup () in
-    let status =
-      Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero closed lookup.made_in
-      |> unless_closed ~func:"Graph.instantiate" args
-    in
-    (* On the caller's last use, the graph's finalizer could otherwise destroy it during the
-       call. *)
-    keep_alive template;
-    own_created "cu_graph_instantiate_with_flags" status
+    make_or_release exec
       ~release:(fun () ->
-        clean_up "cu_graph_exec_destroy" (Cuda.cu_graph_exec_destroy_of !@exec origin))
+        let attempt exec =
+          let status = Cuda.cu_graph_exec_destroy_of exec origin in
+          (is_refused status, fun () -> clean_up "cu_graph_exec_destroy" status)
+        in
+        roll_back ~keep:(find_context lookup, captured_lifetimes) attempt !@exec)
       (fun () ->
+        let status =
+          Cuda.cu_graph_instantiate_with_flags_in exec graph Unsigned.ULLong.zero closed
+            lookup.made_in
+          |> unless_closed ~func:"Graph.instantiate" args
+        in
+        (* On the caller's last use, the graph's finalizer could otherwise destroy it during the
+           call. *)
+        keep_alive template;
+        check "cu_graph_instantiate_with_flags" status;
         let keep_ctx_alive = find_context lookup in
         let result =
           Exec

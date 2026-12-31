@@ -55,6 +55,8 @@ Two test categories:
 
 A test with a golden runs through `test/support/run_test.exe`, which sends the stdout of a failing test to stderr: dune drops it otherwise, with the name of the failed check. A new stanza needs both the `action` and `(deps %{test})`, since dune does not build a `%{test}` that is only an argument.
 
+To interrupt a call at each of its allocations, use `at_each_allocation` and its companions in `test/support/test_support.ml`. A new constructor gets a case in `test/interrupted_constructors/`.
+
 What some GPU tests must catch is kept as deliberate breakages of `src/cuda.ml`, in `test/*/mutants.toml`. The head of `test/refused_free/mutants.toml` says how to run them.
 
 No test checks the links into NVIDIA's documentation: `python3 tools/check_doc_links.py` does, and the weekly workflow `doc-links.yml` runs it. Run it when you add one.

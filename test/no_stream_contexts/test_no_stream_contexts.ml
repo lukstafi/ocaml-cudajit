@@ -34,24 +34,16 @@ let untested =
   lazy (prerr_endline "Not tested: a context switch during a call, which needs Gc.Memprof")
 
 (* Runs [f] in the context [first], and [action] at the [n]th allocation, as the hook of an
-   unrelated finalizer could. Returns whether [f] got that far. OCaml 5.0 to 5.2 lack Memprof: there
-   [action] comes before [f]. *)
+   unrelated finalizer could. Returns whether [f] got that far. Without Memprof [action] comes
+   before [f]. *)
 let at_allocation ~first n action f =
-  let allocations = ref 0 in
-  let on_alloc _ =
-    incr allocations;
-    if !allocations = n then action ();
-    None
-  in
-  let tracker = { Gc.Memprof.null_tracker with alloc_minor = on_alloc; alloc_major = on_alloc } in
   in_context first (fun () ->
-      match ignore (Gc.Memprof.start ~sampling_rate:1. ~callstack_size:0 tracker) with
-      | exception Failure _ ->
-          Lazy.force untested;
-          action ();
-          f ()
-      | () -> Fun.protect ~finally:Gc.Memprof.stop f);
-  !allocations >= n
+      if Test_support.has_memprof then fst (Test_support.at_allocation n action f)
+      else (
+        Lazy.force untested;
+        action ();
+        f ();
+        false))
 
 let switching ~first ~second n = at_allocation ~first n (fun () -> Context.set_current second)
 

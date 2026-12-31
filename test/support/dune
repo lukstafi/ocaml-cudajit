@@ -1,6 +1,9 @@
 (library
  (name test_support)
- (modules test_support))
+ (modules test_support)
+ (foreign_stubs
+  (language c)
+  (names pending_signal)))
 
 (executable
  (name run_test)

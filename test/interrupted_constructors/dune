@@ -1,0 +1,9 @@
+(test
+ (name test_interrupted_constructors)
+ (libraries cudajit.cuda cudajit.nvrtc test_support)
+ (modes native)
+ (enabled_if
+  (<> %{env:CUDAJIT_NO_GPU=false} true))
+ (deps %{test})
+ (action
+  (run ../support/run_test.exe %{test})))
