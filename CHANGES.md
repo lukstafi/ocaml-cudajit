@@ -2,6 +2,12 @@
 
 ### Fixed
 
+- `Context.push_current`, `set_current`, `enable_peer_access` and
+  `disable_peer_access`, and `memcpy_peer` of `Deviceptr` and `Stream`, keep the
+  contexts they are given alive until the driver call has returned. On its last use,
+  a context could be destroyed during the call by a garbage collection in another
+  thread. The driver then got the destroyed context (#104).
+
 - What `cuda_call_hook` makes in the primary context when it hears of the retain by
   `Context.get_primary` keeps that context alive. If the context was still current
   after its last value had been released, it could be reset under a stream, an event,

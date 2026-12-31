@@ -385,7 +385,11 @@ module Context : sig
   type t
   (** See
       {{:https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html#group__cuda__types_1gaf9f5bd81658f866613785b3a0bb7d7d9}
-       CUcontext}. *)
+       CUcontext}.
+
+      An operation that is given a value from {!create} or {!get_primary} keeps it alive until its
+      driver call has returned, also when the program does not use the value again. After that,
+      being current does not keep a context alive. *)
 
   val sexp_of_t : t -> Sexplib0.Sexp.t
 
