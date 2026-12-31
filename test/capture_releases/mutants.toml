@@ -149,6 +149,7 @@ old = '''
           discount_capture ~counted stream'''
 new = '''
 ->
+          ignore counted;
           Atomic.decr stream.captures;
           Atomic.decr open_captures'''
 
