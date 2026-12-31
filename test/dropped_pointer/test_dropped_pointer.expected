@@ -31,6 +31,14 @@ Event.record: PASS
 Event.wait: PASS
 Event.elapsed_time, start: PASS
 Event.elapsed_time, end: PASS
+Context.push_current: PASS
+Context.set_current: PASS
+Context.enable_peer_access: PASS
+Context.disable_peer_access: PASS
+Deviceptr.memcpy_peer, destination context: PASS
+Deviceptr.memcpy_peer, source context: PASS
+Stream.memcpy_peer, destination context: PASS
+Stream.memcpy_peer, source context: PASS
 Module.get_global, stored by a finalizer: PASS
 Module.get_function, stored by a finalizer: PASS
 Event.create, stored by a finalizer: PASS

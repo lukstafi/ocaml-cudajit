@@ -1986,8 +1986,17 @@ module Context = struct
     check "cu_ctx_get_current" @@ Cuda.cu_ctx_get_current ctx;
     !@ctx
 
-  let push_current ctx = check "cu_ctx_push_current" @@ Cuda.cu_ctx_push_current ctx
-  let set_current ctx = check "cu_ctx_set_current" @@ Cuda.cu_ctx_set_current ctx
+  (* Each operation on a given context keeps it alive until the hook has heard of the driver call,
+     also on the caller's last use. The call lets other threads run, whose collections could destroy
+     the context under it. And what the hook makes in the context has to find it to retain it. *)
+
+  let push_current ctx =
+    check "cu_ctx_push_current" @@ Cuda.cu_ctx_push_current ctx;
+    keep_alive ctx
+
+  let set_current ctx =
+    check "cu_ctx_set_current" @@ Cuda.cu_ctx_set_current ctx;
+    keep_alive ctx
 
   let get_primary device =
     let open Ctypes in
@@ -2020,10 +2029,12 @@ module Context = struct
     release_stream ~completed no_stream
 
   let disable_peer_access ctx =
-    check "cu_ctx_disable_peer_access" @@ Cuda.cu_ctx_disable_peer_access ctx
+    check "cu_ctx_disable_peer_access" @@ Cuda.cu_ctx_disable_peer_access ctx;
+    keep_alive ctx
 
   let enable_peer_access ?(flags = Unsigned.UInt.zero) ctx =
-    check "cu_ctx_enable_peer_access" @@ Cuda.cu_ctx_enable_peer_access ctx flags
+    check "cu_ctx_enable_peer_access" @@ Cuda.cu_ctx_enable_peer_access ctx flags;
+    keep_alive ctx
 
   type limit =
     | STACK_SIZE
@@ -2271,7 +2282,8 @@ module Deviceptr = struct
     check "cu_memcpy_peer"
     @@ with_live_memory ~func:"Deviceptr.memcpy_peer"
          [ ("dst", dst); ("src", src) ]
-         (fun () -> Cuda.cu_memcpy_peer dst_ptr dst_ctx src_ptr src_ctx size)
+         (fun () -> Cuda.cu_memcpy_peer dst_ptr dst_ctx src_ptr src_ctx size);
+    keep_alive (dst_ctx, src_ctx)
 
   let memset_d8 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length =
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in
@@ -3229,7 +3241,8 @@ module Stream = struct
     check "cu_memcpy_peer_async"
     @@ with_live_memory_on stream ~func:"Stream.memcpy_peer"
          [ ("dst", dst); ("src", src) ]
-         (Cuda.cu_memcpy_peer_async dst_ptr dst_ctx src_ptr src_ctx size)
+         (Cuda.cu_memcpy_peer_async dst_ptr dst_ctx src_ptr src_ctx size);
+    keep_alive (dst_ctx, src_ctx)
 
   let memset_d8 ?(offset = 0) (Deviceptr { ptr; _ } as allocation) v ~length stream =
     let ptr = Unsigned.UInt64.add ptr (Unsigned.UInt64.of_int offset) in

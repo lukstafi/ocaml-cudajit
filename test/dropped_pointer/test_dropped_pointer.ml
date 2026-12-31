@@ -1,6 +1,7 @@
-(* An operation on the last use of a device pointer or an event keeps it alive until its driver call
-   has returned: a collection inside the operation does not free the memory or destroy the event. A
-   failing case ends the program, so run them one by one, giving the name, to see which ones fail.
+(* An operation on the last use of a device pointer, an event or a context keeps it alive until its
+   driver call has returned: a collection inside the operation does not free the memory or destroy
+   the event or the context. A failing case ends the program, so run them one by one, giving the
+   name, to see which ones fail.
 
    Also, a value that a finalizer has made reachable again keeps what it needs, or is marked as
    released. *)
@@ -148,7 +149,7 @@ let () =
     Bigarray.genarray_of_array1 (Bigarray.Array1.create Bigarray.char Bigarray.c_layout 16)
   in
   (* Runs [run] on the last use of the value from [make], and checks that the driver call
-     [operation] comes before [release], the one that ends the memory or the event. *)
+     [operation] comes before [release], the one that ends the memory, the event or the context. *)
   let last_use_of ~make ~release ?(refused = false) name operation run =
     let returned = ref false and released = ref false in
     (* Allocates nothing unless it fails: a collection here could finalize the value, which is fine
@@ -158,7 +159,7 @@ let () =
       else if message = release then
         if !returned then released := true
         else (
-          (* The operation must not reach the driver now: the address or the event is dead. *)
+          (* The operation must not reach the driver now: what it was given is dead. *)
           prerr_endline (name ^ ": FAIL, released before the call returned");
           exit 2)
     in
@@ -270,6 +271,40 @@ let () =
       ignore (Event.elapsed_time ~start ~end_:other_event : float));
   last_use_of_event "Event.elapsed_time, end" "cu_event_elapsed_time" (fun end_ ->
       ignore (Event.elapsed_time ~start:other_event ~end_ : float));
+  let other = Stream.mem_alloc stream ~size_in_bytes in
+  let popped_context () =
+    let context = Context.create [] device in
+    ignore (Context.pop_current () : Context.t);
+    context
+  in
+  let last_use_of_context ?refused name =
+    last_use_of ~make:popped_context ~release:"cu_ctx_destroy" ?refused name
+  in
+  (* If the context is current when it is destroyed, the driver pops it: [ctx] is current again. *)
+  last_use_of_context "Context.push_current" "cu_ctx_push_current" Context.push_current;
+  last_use_of_context "Context.set_current" "cu_ctx_set_current" (fun context ->
+      Context.push_current ctx;
+      Context.set_current context);
+  (* The driver refuses these two for contexts of the same device. *)
+  last_use_of_context "Context.enable_peer_access" "cu_ctx_enable_peer_access" ~refused:true
+    (fun context -> Context.enable_peer_access context);
+  last_use_of_context "Context.disable_peer_access" "cu_ctx_disable_peer_access" ~refused:true
+    Context.disable_peer_access;
+  (* The context of the copied memory, by a value that the memory does not retain. *)
+  let last_use_of_primary name =
+    last_use_of
+      ~make:(fun () -> Context.get_primary device)
+      ~release:"cu_device_primary_ctx_release" name
+  in
+  last_use_of_primary "Deviceptr.memcpy_peer, destination context" "cu_memcpy_peer" (fun dst_ctx ->
+      Deviceptr.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx ~src:other ~src_ctx:ctx ());
+  last_use_of_primary "Deviceptr.memcpy_peer, source context" "cu_memcpy_peer" (fun src_ctx ->
+      Deviceptr.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx:ctx ~src:other ~src_ctx ());
+  last_use_of_primary "Stream.memcpy_peer, destination context" "cu_memcpy_peer_async"
+    (fun dst_ctx ->
+      Stream.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx ~src:other ~src_ctx:ctx stream);
+  last_use_of_primary "Stream.memcpy_peer, source context" "cu_memcpy_peer_async" (fun src_ctx ->
+      Stream.memcpy_peer ~size_in_bytes ~dst:kept ~dst_ctx:ctx ~src:other ~src_ctx stream);
   let stored name test = if selected name then test name in
   let release = "cu_module_unload" in
   stored "Module.get_global, stored by a finalizer" (fun name ->
@@ -299,7 +334,7 @@ let () =
           Stream.destroy stream;
           ptr)
         Deviceptr.mem_free);
-  (* The asynchronous copies used [host] and [kept]. The unloading of the kernel's module would look
-     like that of a global's. *)
-  ignore (Sys.opaque_identity (host, kept, kernel, other_event));
+  (* The asynchronous copies used [host], [kept] and [other]. The unloading of the kernel's module
+     would look like that of a global's. *)
+  ignore (Sys.opaque_identity (host, kept, other, kernel, other_event));
   Stream.destroy stream
