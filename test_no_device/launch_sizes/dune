@@ -4,4 +4,7 @@
 
 (test
  (name test_launch_sizes)
- (modules test_launch_sizes kernel_launch_sizes))
+ (modules test_launch_sizes kernel_launch_sizes)
+ (deps %{test})
+ (action
+  (run ../../test/support/run_test.exe %{test})))

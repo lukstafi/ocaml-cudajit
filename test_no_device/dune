@@ -1,8 +1,10 @@
 (test
  (name saxpy_ptx)
- (deps saxpy_ptx.expected)
+ (deps saxpy_ptx.expected %{test})
  (libraries dynlink cudajit.nvrtc)
- (modes native))
+ (modes native)
+ (action
+  (run ../test/support/run_test.exe %{test})))
 
 (executable
  (name test_computemode)
@@ -19,7 +21,7 @@
  (action
   (with-stdout-to
    test_computemode.actual
-   (run ./test_computemode.exe))))
+   (run ../test/support/run_test.exe %{exe:test_computemode.exe}))))
 
 (rule
  (alias runtest)
