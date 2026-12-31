@@ -86,6 +86,10 @@
   that all functions of `Deviceptr` run synchronously, since CUDA can return from
   a memset or a copy before the device is done (#88).
 
+- The interface of `Deviceptr.mem_alloc` no longer calls its finalizer safe without
+  saying that it does not wait for the device. Only launches retain the pointer:
+  before you drop it, wait for any copy or memset that uses the memory (#110).
+
 - The interface says how several threads or domains can use one `Stream.t`, and
   what they may do while one of them is in `Stream.destroy`: free the stream's
   memory, or destroy the stream too (#44).
